@@ -50,7 +50,7 @@ and [FAQ](https://davmail.sourceforge.net/faq.html), except those marked †, wh
 | Folder rename and delete | Yes | No |
 | Read-only by default, per-folder write allowlist | No such setting documented | Yes |
 | `\Deleted` messages | Deleted immediately by default (`imapAutoExpunge`) | Deleted on `EXPUNGE`, recoverable |
-| Outcome check after a lost response | — | Move, flags, expunge, append, send |
+| Outcome check after a lost response | — | Move, copy, flags, expunge, append, send |
 | Envelope and header recipients differ | — | Refused, or sent as Bcc |
 
 ## What we measured

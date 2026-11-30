@@ -1,0 +1,8 @@
+url = "https://mail.example.com/EWS/Exchange.asmx"
+user = 'DOMAIN\user'
+
+# Read-only until folders are listed here.
+#write = ["INBOX", "Deleted Items"]
+
+# Enables sending.
+#smtp = "127.0.0.1:2025"

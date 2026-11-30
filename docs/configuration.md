@@ -1,22 +1,33 @@
 # Configuration
 
-All settings are environment variables.
+Settings are read from `~/.config/ewsbridge/config.toml` (or `$XDG_CONFIG_HOME`, or the file
+named by `EWSBRIDGE_CONFIG`). Environment variables override the file. Unknown settings and
+secrets in the file are errors.
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `EWSBRIDGE_URL` | required | EWS endpoint, usually `https://host/EWS/Exchange.asmx`. https only. |
-| `EWSBRIDGE_USER` | required | Login, usually `DOMAIN\user`. |
-| `EWSBRIDGE_LISTEN` | `127.0.0.1:2143` | Must be a loopback address. |
-| `EWSBRIDGE_WRITE` | none | Comma-separated writable folders; `*` allows all. |
-| `EWSBRIDGE_SMTP` | off | Loopback address for the SMTP server, e.g. `127.0.0.1:2025`. Enables sending. |
-| `EWSBRIDGE_DATA` | `~/.local/share/ewsbridge` | Database and cache. One process per directory. |
-| `EWSBRIDGE_CACHE_MB` | `200` | Body cache limit, least recently used first out. |
+```toml
+url = "https://mail.example.com/EWS/Exchange.asmx"
+user = 'DOMAIN\user'
+write = ["INBOX", "Deleted Items"]
+smtp = "127.0.0.1:2025"
+```
+
+| Setting | Variable | Default | Meaning |
+|---|---|---|---|
+| `url` | `EWSBRIDGE_URL` | required | EWS endpoint. https only. |
+| `user` | `EWSBRIDGE_USER` | required | Login, usually `DOMAIN\user`. |
+| `listen` | `EWSBRIDGE_LISTEN` | `127.0.0.1:2143` | Must be a loopback address. |
+| `smtp` | `EWSBRIDGE_SMTP` | off | Loopback address for the SMTP server. Enables sending. |
+| `write` | `EWSBRIDGE_WRITE` | none | Writable folders; `*` allows all. The variable is comma-separated. |
+| `data` | `EWSBRIDGE_DATA` | `~/.local/share/ewsbridge` | Database and cache. One process per directory. |
+| `cache_mb` | `EWSBRIDGE_CACHE_MB` | `200` | Body cache limit, least recently used first out. |
+
+An empty variable turns `smtp` or `write` off even if the file sets it.
 
 ## Allowing writes
 
 Names are exact, case-sensitive paths as printed by `ewsbridge sync`, with `/` between
-levels; the inbox is always `INBOX`. Subfolders are not included. A folder whose name
-contains a comma can only be allowed with `*`.
+levels; the inbox is always `INBOX`. Subfolders are not included. Use the file
+for a folder whose name contains a comma.
 
 1. Create a test folder in another client and allow only that.
 2. Add the trash folder, so that deleting (a move to trash) works. Note that "empty
@@ -44,6 +55,9 @@ Delete the data directory to start over; clients will then resync everything. Th
 password and the local IMAP password are in the keyring under the service `ewsbridge`.
 
 ## Troubleshooting
+
+Run `ewsbridge doctor` first. It checks the configuration, keyring, network, TLS, NTLM and
+folder names, and makes at most one login attempt.
 
 - **login is blocked**: Exchange rejected the password once. Run `ewsbridge set-password`,
   delete `login-blocked` in the data directory, and restart.

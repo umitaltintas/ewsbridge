@@ -112,6 +112,10 @@ fn session(app: Arc<App>, s: TcpStream) -> Result<()> {
     Ok(())
 }
 
+fn join(x: &[u32]) -> String {
+    x.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+}
+
 fn numbered(base: &str) -> Option<&str> {
     let s = base
         .strip_prefix("BODY.PEEK[")
@@ -618,7 +622,48 @@ impl Sess {
         let uids: Vec<u32> = rows.iter().map(|r| r.uid).collect();
         // The lock stops other sessions from assigning UIDs between the move and the sync.
         let l = lock();
+        let mut key = None;
+        let mut wanted = Vec::new();
+        let mut before = 0;
+        if !mv {
+            wanted = self.message_ids(n, &rows)?;
+            let k = format!("copy {n} {dn} {}", ids.join(","));
+            self.st
+                .sync_locked(&l, &mut self.ews, dn, &did, &[], |_| Ok(()))?;
+            if let Some(b) = self.st.intent(&k)?
+                && let Some(d) = self.copied(dn, b, &wanted)?
+            {
+                eprintln!("COPY was already completed by an earlier attempt");
+                self.st.clear_intent(&k);
+                return Ok(format!("OK [COPYUID {dval} {} {}] done", join(&uids), join(&d)));
+            }
+            before = self.st.uidnext(dn)?;
+            self.st.set_intent(&k, before)?;
+            key = Some(k);
+        }
         let new = self.ews.transfer(&g, &dg, &ids, &did, mv);
+        if let (Some(k), Err(e)) = (&key, &new)
+            && crate::ews::is_net(e)
+        {
+            eprintln!("COPY response lost, looking in the destination: {e:#}");
+            let mut found = None;
+            for wait in [0, 1, 3] {
+                std::thread::sleep(Duration::from_secs(wait));
+                self.st
+                    .sync_locked(&l, &mut self.ews, dn, &did, &[], |_| Ok(()))?;
+                found = self.copied(dn, before, &wanted)?;
+                if found.is_some() {
+                    break;
+                }
+            }
+            if let Some(d) = found {
+                self.st.clear_intent(k);
+                return Ok(format!("OK [COPYUID {dval} {} {}] done", join(&uids), join(&d)));
+            }
+        }
+        if let Some(k) = &key {
+            self.st.clear_intent(k)
+        }
         let mut code = String::new();
         if let Ok(v) = &new {
             match self
@@ -630,11 +675,10 @@ impl Sess {
                         .collect::<Result<Vec<_>>>()
                 }) {
                 Ok(d) if d.iter().all(Option::is_some) => {
-                    let j = |x: &[u32]| x.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
                     code = format!(
                         "[COPYUID {dval} {} {}] ",
-                        j(&uids),
-                        j(&d.into_iter().flatten().collect::<Vec<_>>())
+                        join(&uids),
+                        join(&d.into_iter().flatten().collect::<Vec<_>>())
                     );
                 }
                 Ok(_) => {}
@@ -650,6 +694,28 @@ impl Sess {
             mv && !now.iter().any(|r| uids.binary_search(&r.uid).is_ok())
         })?;
         Ok(format!("OK {code}done"))
+    }
+
+    fn message_ids(&mut self, n: i64, rows: &[Row]) -> Result<Vec<Option<String>>> {
+        let m = self.st.metas(&mut self.ews, n, rows)?;
+        Ok(rows
+            .iter()
+            .map(|r| m.get(&r.uid).and_then(|c| proto::envelope_id(&c.envelope)))
+            .collect())
+    }
+
+    fn copied(&mut self, n: i64, from: u32, wanted: &[Option<String>]) -> Result<Option<Vec<u32>>> {
+        let new: Vec<Row> = self.st.rows(n)?.into_iter().filter(|r| r.uid >= from).collect();
+        let have = self.message_ids(n, &new)?;
+        let mut used = vec![false; new.len()];
+        let mut out = Vec::new();
+        for w in wanted {
+            let hit = (0..new.len()).find(|i| !used[*i] && w.is_some() && have[*i] == *w);
+            let Some(i) = hit else { return Ok(None) };
+            used[i] = true;
+            out.push(new[i].uid);
+        }
+        Ok(Some(out))
     }
 
     fn expunge(&mut self, set: Option<&str>) -> Result<String> {
@@ -676,28 +742,45 @@ impl Sess {
             .get(1)
             .is_some_and(|f| f.to_ascii_uppercase().contains("\\SEEN"));
         self.st.sync(&mut self.ews, n, &id, |_| Ok(()))?;
+        let want = [proto::message_id(&m).map(|k| proto::quote(&k))];
+        let key = format!(
+            "append {n} {}",
+            proto::fingerprint(want[0].as_deref().unwrap_or(""), &[], &m)
+        );
+        if let Some(b) = self.st.intent(&key)?
+            && let Some(u) = self.copied(n, b, &want)?
+        {
+            eprintln!("APPEND was already completed by an earlier attempt");
+            self.st.clear_intent(&key);
+            return Ok(format!("OK [APPENDUID {val} {}] done", join(&u)));
+        }
         let before = self.st.uidnext(n)?;
+        self.st.set_intent(&key, before)?;
         let item = match self.ews.save(&g, &id, &m, seen) {
             Ok(i) => i,
             Err(e) if crate::ews::is_net(&e) => {
                 eprintln!("APPEND response lost, searching by Message-ID: {e:#}");
-                self.st.sync(&mut self.ews, n, &id, |_| Ok(()))?;
-                let new: Vec<Row> = self.st.rows(n)?.into_iter().filter(|r| r.uid >= before).collect();
-                let metas = self.st.metas(&mut self.ews, n, &new)?;
-                let hit = proto::message_id(&m).and_then(|k| {
-                    new.iter().find(|r| {
-                        metas
-                            .get(&r.uid)
-                            .is_some_and(|c| c.envelope.ends_with(&format!("{})", proto::quote(&k))))
-                    })
-                });
-                match hit {
-                    Some(r) => return Ok(format!("OK [APPENDUID {val} {}] done", r.uid)),
+                let mut found = None;
+                for wait in [0, 1, 3] {
+                    std::thread::sleep(Duration::from_secs(wait));
+                    self.st.sync(&mut self.ews, n, &id, |_| Ok(()))?;
+                    found = self.copied(n, before, &want)?;
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                self.st.clear_intent(&key);
+                match found {
+                    Some(u) => return Ok(format!("OK [APPENDUID {val} {}] done", join(&u))),
                     None => bail!("not saved: {e:#}"),
                 }
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                self.st.clear_intent(&key);
+                return Err(e);
+            }
         };
+        self.st.clear_intent(&key);
         if let Err(e) = self.st.sync(&mut self.ews, n, &id, |_| Ok(())) {
             eprintln!("append succeeded, sync failed: {e:#}")
         }

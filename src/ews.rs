@@ -56,12 +56,8 @@ pub enum SendError {
 
 pub struct Grant(());
 impl Grant {
-    pub fn check(list: &str, path: &str) -> Result<Grant> {
-        if list
-            .split(',')
-            .map(str::trim)
-            .any(|x| !x.is_empty() && (x == "*" || x == path))
-        {
+    pub fn check(list: &[String], path: &str) -> Result<Grant> {
+        if !path.is_empty() && list.iter().any(|x| x == "*" || x == path) {
             return Ok(Grant(()));
         }
         bail!("[NOPERM] read-only")
@@ -330,6 +326,35 @@ impl Ews {
             c => bail!("{name}: HTTP {c}"),
         }
         Ok(out)
+    }
+
+    pub fn probe(&mut self) -> Result<(u32, bool)> {
+        let e = &mut self.easy;
+        e.reset();
+        e.url(&self.cfg.url)?;
+        if let Ok(v) = std::env::var("EWSBRIDGE_CONNECT_TO") {
+            let mut l = List::new();
+            l.append(&v)?;
+            e.connect_to(l)?;
+        }
+        e.connect_timeout(Duration::from_secs(20))?;
+        e.timeout(Duration::from_secs(40))?;
+        e.post(true)?;
+        e.post_fields_copy(b"")?;
+        let mut ntlm = false;
+        {
+            let mut t = e.transfer();
+            t.write_function(|d| Ok(d.len()))?;
+            t.header_function(|h| {
+                let h = String::from_utf8_lossy(h).to_ascii_lowercase();
+                ntlm |= h
+                    .strip_prefix("www-authenticate:")
+                    .is_some_and(|v| v.trim().starts_with("ntlm"));
+                true
+            })?;
+            t.perform()?;
+        }
+        Ok((self.easy.response_code()?, ntlm))
     }
 
     pub fn folders(&mut self) -> Result<Vec<Folder>> {
@@ -777,11 +802,12 @@ mod tests {
     }
     #[test]
     fn grant() {
-        assert!(Grant::check("", "INBOX").is_err());
-        assert!(Grant::check(" ", "").is_err());
-        assert!(Grant::check("a,b", "a/b").is_err());
-        assert!(Grant::check("a, b", "b").is_ok());
-        assert!(Grant::check("*", "INBOX").is_ok());
+        let l = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(Grant::check(&[], "INBOX").is_err());
+        assert!(Grant::check(&l(&["", " "]), "").is_err());
+        assert!(Grant::check(&l(&["a", "b"]), "a/b").is_err());
+        assert!(Grant::check(&l(&["a", "b, c"]), "b, c").is_ok());
+        assert!(Grant::check(&l(&["*"]), "INBOX").is_ok());
     }
     #[test]
     fn one_send_path_and_no_hard_delete() {

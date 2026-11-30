@@ -26,6 +26,7 @@ from xml.sax.saxutils import escape, unescape
 TOKEN = "0" * 48
 OK = 'ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>'
 FOLDERS = {"inbox": "INBOX", "sentitems": "Sent", "drafts": "Drafts", "deleteditems": "Trash", "junkemail": "Junk"}
+PROCS = []
 passed = failed = 0
 
 
@@ -45,6 +46,8 @@ class Exchange:
         self.items, self.log, self.delivered, self.calls = {}, [], [], []
         self.fault = None
         self.extra = {}
+        self.down = False
+        self.logins = 0
 
     def add(self, folder, mime):
         i = f"item{len(self.items)}"
@@ -55,6 +58,8 @@ class Exchange:
     def handle(self, body):
         op = re.search(r"<s:Body><m:(\w+)", body)[1]
         with self.lock:
+            if self.down:
+                raise ConnectionError
             self.calls.append(op)
             return getattr(self, op)(body)
 
@@ -80,9 +85,14 @@ class Exchange:
         folder = re.search(r'<m:SyncFolderId><t:FolderId Id="(.*?)"', body)[1]
         state = re.search(r"<m:SyncState>(\d+)", body)
         start = int(state[1]) if state else 0
+        if state and self.fault == "state":
+            return (
+                '<m:SyncFolderItemsResponseMessage ResponseClass="Error">'
+                "<m:ResponseCode>ErrorInvalidSyncStateData</m:ResponseCode></m:SyncFolderItemsResponseMessage>"
+            )
         changes = ""
         for f, i in self.log[start:]:
-            if f == folder:
+            if f == folder and not self.items[i].get("gone"):
                 read = str(self.items[i]["read"]).lower()
                 tag = "Update" if self.items[i].get("seen") else "Create"
                 changes += (
@@ -136,7 +146,31 @@ class Exchange:
             f'<m:UpdateItemResponseMessage {OK}<t:ItemId Id="{i}"/></m:UpdateItemResponseMessage>' for i in ids
         )
 
+    def CopyItem(self, body):
+        dst = re.search(r'<m:ToFolderId><t:FolderId Id="(.*?)"', body)[1]
+        ids = re.findall(r'<t:ItemId Id="(\w+)"', body)
+        if self.fault == "lose-before":
+            raise ConnectionError
+        new = [self.add(dst, self.items[i]["mime"]) for i in (ids[:1] if self.fault == "partial" else ids)]
+        self.down = self.fault == "die"
+        if self.fault in ("lose-after", "die", "partial"):
+            raise ConnectionError
+        return "".join(
+            f'<m:CopyItemResponseMessage {OK}<t:ItemId Id="{i}"/></m:CopyItemResponseMessage>' for i in new
+        )
+
+    def append(self, body):
+        mime = base64.b64decode(re.search(r"<t:MimeContent.*?>(.*?)</t:MimeContent>", body, re.S)[1])
+        dst = re.search(r'<m:SavedItemFolderId><t:FolderId Id="(.*?)"', body)[1]
+        i = self.add(dst, mime)
+        self.down = self.fault == "die"
+        if self.fault in ("lose-after", "die"):
+            raise ConnectionError
+        return f'<m:CreateItemResponseMessage {OK}<t:ItemId Id="{i}"/></m:CreateItemResponseMessage>'
+
     def CreateItem(self, body):
+        if 'MessageDisposition="SaveOnly"' in body:
+            return self.append(body)
         assert 'MessageDisposition="SendAndSaveCopy"' in body
         if self.fault and self.fault.startswith("Error"):
             return (
@@ -198,6 +232,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
         auth = self.headers.get("Authorization", "")
         kind = base64.b64decode(auth[5:])[8] if auth.startswith("NTLM ") else 0
+        if kind == 3:
+            EX.logins += 1
         if EX.fault == "401" and kind == 3:
             return self.reply(401, headers=[("WWW-Authenticate", "NTLM")])
         if kind == 3:
@@ -249,7 +285,8 @@ class Bridge:
 
     def start(self):
         self.log = open(f"{self.data}/log", "ab")
-        self.proc = subprocess.Popen([self.binary, "serve"], env=self.env, stderr=self.log)
+        self.proc = subprocess.Popen([self.binary, "serve"], env=self.env, stdout=self.log, stderr=self.log)
+        PROCS.append(self.proc)
         for _ in range(100):
             try:
                 socket.create_connection(("127.0.0.1", self.imap_port), 1).close()
@@ -407,6 +444,56 @@ def disabled(binary, tmp):
     check("SMTP refuses non-loopback addresses", r.returncode != 0 and b"non-loopback" in r.stderr)
 
 
+def doctor(binary, tmp):
+    print("# doctor and configuration file")
+    b = Bridge(binary, tmp, PORT, smtp=False)
+    b.stop()
+    base = {k: v for k, v in b.env.items() if not k.startswith("EWSBRIDGE_")}
+    url = b.env["EWSBRIDGE_URL"]
+    conf = f"{b.data}/config.toml"
+    good = f"url = '{url}'\nuser = 'EXCH\\user'\nlisten = '{b.env['EWSBRIDGE_LISTEN']}'\ndata = '{b.data}'\n"
+
+    def run_doctor(text, **env):
+        with open(conf, "w") as f:
+            f.write(text)
+        EX.calls.clear()
+        e = dict(base, EWSBRIDGE_CONFIG=conf, **env)
+        r = subprocess.run([binary, "doctor"], env=e, capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout + r.stderr
+
+    code, out = run_doctor(good + "write = ['INBOX']")
+    check("healthy setup", code == 0 and "login works" in out and "FAIL" not in out, out)
+    check("it prints no secrets", TOKEN not in out and "= password" not in out)
+    code, out = run_doctor(good + "write = ['Inbx']")
+    check("misspelled folder", code == 1 and "Inbx does not exist" in out, out)
+    code, out = run_doctor(good + "wirte = []")
+    check("misspelled setting", code == 1 and "unknown setting wirte" in out and not EX.calls, out)
+    code, out = run_doctor(good + "smtp = '0.0.0.0:2025'")
+    check("non-loopback address, and no login then", code == 1 and "not loopback" in out and not EX.calls, out)
+    code, out = run_doctor(good.replace(str(PORT), "1"))
+    check("unreachable server", code == 1 and "cannot reach" in out, out)
+    code, out = run_doctor(good, SSL_CERT_FILE="/dev/null")
+    check("untrusted certificate", code == 1 and "cannot reach" in out and not EX.calls, out)
+    EX.logins = 0
+    EX.fault = "401"
+    code, out = run_doctor(good)
+    check("wrong password: exactly one attempt", code == 1 and EX.logins == 1 and "login failed" in out, (EX.logins, out))
+    code, out = run_doctor(good)
+    EX.fault = None
+    check("then none at all", code == 1 and EX.logins == 1 and "login is blocked" in out, (EX.logins, out))
+    os.remove(f"{b.data}/login-blocked")
+    with open(conf, "w") as f:
+        f.write(good)
+    b.env = dict(base, EWSBRIDGE_CONFIG=conf)
+    b.start()
+    try:
+        b.imap().select("INBOX")
+        check("serve uses the file, and nothing is writable", False)
+    except imaplib.IMAP4.readonly:
+        check("serve uses the file, and nothing is writable", True)
+    b.stop()
+
+
 def leaves(m, prefix=""):
     if m.get_content_type() == "message/rfc822":
         yield prefix or "1", m
@@ -546,6 +633,79 @@ def search(b):
     check("literal argument", r[0] == "OK")
 
 
+def run(f):
+    try:
+        return f()[0]
+    except imaplib.IMAP4.abort:
+        return "CLOSED"
+    except imaplib.IMAP4.error:
+        return "NO"
+    except OSError:
+        return "CLOSED"
+
+
+def count(folder, i):
+    return sum(x["folder"] == folder and f"<{i}@".encode() in x["mime"] for x in EX.items.values())
+
+
+def recovery(b):
+    print("# sync state recovery")
+    old = [EX.add("drafts", mail(f"r{i}")) for i in range(3)]
+    c = b.imap()
+    c.select("Drafts", readonly=True)
+    before = c.uid("SEARCH", "ALL")[1][0].split()
+    EX.items[old[1]]["gone"] = True
+    EX.add("drafts", mail("r9"))
+    EX.fault = "state"
+    r = c.noop()[0]
+    EX.fault = None
+    after = c.uid("SEARCH", "ALL")[1][0].split()
+    want = [before[0], before[2], str(int(before[2]) + 1).encode()]
+    check("invalid sync state: UIDs survive, changes are applied", r == "OK" and after == want, (r, before, after))
+    c.select("Drafts", readonly=True)
+    check("and stay stable afterwards", c.uid("SEARCH", "ALL")[1][0].split() == want)
+
+
+def copies(b):
+    print("# copy and append outcomes")
+
+    def copy(name, fault, n, first, again, total):
+        src = [f"c{name}{i}" for i in range(n)]
+        for i in src:
+            EX.add("inbox", mail(i))
+        c = b.imap()
+        c.select("INBOX")
+        u = b",".join(c.uid("SEARCH", "ALL")[1][0].split()[-n:]).decode()
+        EX.fault = fault
+        r = run(lambda: c.uid("COPY", u, "Trash"))
+        EX.fault, EX.down = None, False
+        got = [r]
+        if again:
+            c = b.imap()
+            c.select("INBOX")
+            got.append(run(lambda: c.uid("COPY", u, "Trash")))
+        counts = [count("deleteditems", i) for i in src]
+        check(f"copy, {name}", got == [first] + again and counts == total, (got, counts))
+
+    copy("normal", None, 2, "OK", [], [1, 1])
+    copy("twice on purpose", None, 1, "OK", ["OK"], [2])
+    copy("response lost", "lose-after", 2, "OK", [], [1, 1])
+    copy("request lost", "lose-before", 1, "NO", ["OK"], [1])
+    copy("server gone, client retries", "die", 2, "CLOSED", ["OK"], [1, 1])
+    copy("partly done", "partial", 2, "NO", [], [1, 0])
+    for kind, first in (("lose-after", "OK"), ("die", "CLOSED")):
+        EX.fault = kind
+        r = run(lambda: b.imap().append("Trash", None, None, mail("ap" + kind)))
+        EX.fault, EX.down = None, False
+        r2 = run(lambda: b.imap().append("Trash", None, None, mail("ap" + kind))) if first == "CLOSED" else "OK"
+        check(f"append, {kind}", (r, r2) == (first, "OK") and count("deleteditems", "ap" + kind) == 1, (r, r2))
+    for _ in range(2):
+        b.imap().append("Trash", None, None, mail("apx"))
+    check("append twice on purpose", count("deleteditems", "apx") == 2)
+    b.imap().append("Trash", None, None, mail("apy").replace(b"Message-ID", b"X-Other"))
+    check("append without Message-ID", any(b"X-Other: <apy@" in x["mime"] for x in EX.items.values()))
+
+
 def folders(b):
     print("# folders")
     c = b.imap()
@@ -576,7 +736,7 @@ def main(binary):
         server.socket = ctx.wrap_socket(server.socket, server_side=True)
         PORT = server.server_address[1]
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        b = Bridge(binary, tmp, PORT, write="INBOX,Ünï")
+        b = Bridge(binary, tmp, PORT, write="INBOX,Trash,Ünï")
         try:
             try:
                 b.imap()
@@ -587,11 +747,16 @@ def main(binary):
             structure(b)
             search(b)
             folders(b)
+            recovery(b)
+            copies(b)
             disabled(binary, tmp)
             outage(binary, tmp)
+            doctor(binary, tmp)
             check("logs contain no password", TOKEN not in b.logged() and "hello" not in b.logged())
         finally:
-            b.stop()
+            for p in PROCS:
+                p.kill()
+                p.wait()
     print(f"{passed} passed, {failed} failed")
     return bool(failed)
 

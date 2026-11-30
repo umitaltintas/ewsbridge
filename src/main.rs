@@ -1,4 +1,6 @@
 mod cache;
+mod config;
+mod doctor;
 mod ews;
 mod imap;
 mod mime;
@@ -23,17 +25,19 @@ Commands:
   set-password    Store the Exchange password in the keyring (prompts)
   init            Create the local IMAP password in the keyring
   show-token      Print the local IMAP password
+  doctor          Check the setup; makes at most one login attempt
   sync            Sync all folders once and print counts
   serve           Run the IMAP server (default)
 
-Environment:
-  EWSBRIDGE_URL       EWS endpoint, https only (required)
-  EWSBRIDGE_USER      Exchange login, e.g. DOMAIN\\user (required)
-  EWSBRIDGE_LISTEN    Loopback listen address [127.0.0.1:2143]
-  EWSBRIDGE_WRITE     Comma-separated writable folders, * for all [none]
-  EWSBRIDGE_SMTP      Loopback address for sending mail [off]
-  EWSBRIDGE_DATA      Data directory [~/.local/share/ewsbridge]
-  EWSBRIDGE_CACHE_MB  Body cache limit [200]
+Settings come from ~/.config/ewsbridge/config.toml or EWSBRIDGE_CONFIG. Environment
+variables named after each setting, such as EWSBRIDGE_URL, take precedence:
+  url        EWS endpoint, https only (required)
+  user       Exchange login, e.g. DOMAIN\\user (required)
+  listen     Loopback IMAP address [127.0.0.1:2143]
+  smtp       Loopback address for sending mail [off]
+  write      Writable folders, * for all [none]
+  data       Data directory [~/.local/share/ewsbridge]
+  cache_mb   Body cache limit [200]
 ";
 
 pub struct App {
@@ -42,7 +46,7 @@ pub struct App {
     password: String,
     pub token: String,
     pub data: PathBuf,
-    pub write: String,
+    pub write: Vec<String>,
     pub cache_limit: u64,
     pub smtp: Option<String>,
 }
@@ -111,38 +115,22 @@ fn init() -> Result<()> {
     Ok(())
 }
 
-fn data_dir() -> Result<PathBuf> {
-    let data = match std::env::var_os("EWSBRIDGE_DATA") {
-        Some(d) => d.into(),
-        None => PathBuf::from(std::env::var("HOME")?).join(".local/share/ewsbridge"),
-    };
-    std::fs::create_dir_all(data.join("cache"))?;
-    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
-    Ok(data)
-}
-
-fn load() -> Result<Arc<App>> {
-    let data = data_dir()?;
-    let url = std::env::var("EWSBRIDGE_URL").context("EWSBRIDGE_URL is not set")?;
-    if !url.starts_with("https://") {
-        bail!("EWSBRIDGE_URL must use https");
-    }
-    let cache_mb = match std::env::var("EWSBRIDGE_CACHE_MB") {
-        Ok(s) => s.parse::<u32>().context("EWSBRIDGE_CACHE_MB")?,
-        Err(_) => 200,
-    };
+fn load() -> Result<(Arc<App>, String)> {
+    let c = config::load()?;
+    std::fs::create_dir_all(c.data.join("cache"))?;
+    std::fs::set_permissions(&c.data, std::fs::Permissions::from_mode(0o700))?;
     let app = App {
-        url,
-        user: std::env::var("EWSBRIDGE_USER").context("EWSBRIDGE_USER is not set")?,
+        url: c.url,
+        user: c.user,
         password: lookup("exchange")?.context("no password in the keyring; run `ewsbridge set-password`")?,
         token: lookup("imap")?.context("no local password in the keyring; run `ewsbridge init`")?,
-        write: std::env::var("EWSBRIDGE_WRITE").unwrap_or_default(),
-        cache_limit: u64::from(cache_mb) << 20,
-        smtp: std::env::var("EWSBRIDGE_SMTP").ok().filter(|s| !s.is_empty()),
-        data,
+        write: c.write,
+        cache_limit: u64::from(c.cache_mb) << 20,
+        smtp: c.smtp,
+        data: c.data,
     };
     cache::prune(&app.data.join("cache"), app.cache_limit)?;
-    Ok(Arc::new(app))
+    Ok((Arc::new(app), c.listen))
 }
 
 fn sync(app: &App) -> Result<()> {
@@ -196,13 +184,17 @@ fn main() -> Result<()> {
         "set-password" => set_password()?,
         "init" => init()?,
         "show-token" => println!("{}", lookup("imap")?.context("run `ewsbridge init` first")?),
+        "doctor" => {
+            if !doctor::run()? {
+                std::process::exit(1)
+            }
+        }
         "sync" | "serve" => {
-            let app = load()?;
+            let (app, addr) = load()?;
             let _lock = exclusive(&app)?;
             if cmd == "sync" {
                 sync(&app)?;
             } else {
-                let addr = std::env::var("EWSBRIDGE_LISTEN").unwrap_or_else(|_| "127.0.0.1:2143".into());
                 if let Some(a) = app.smtp.clone() {
                     let (l, app) = (smtp::bind(&a)?, app.clone());
                     eprintln!("SMTP {a} (sending enabled)");

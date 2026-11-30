@@ -4,11 +4,6 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-Environment=EWSBRIDGE_URL=https://mail.example.com/EWS/Exchange.asmx
-# A backslash must be doubled here.
-Environment=EWSBRIDGE_USER=DOMAIN\\user
-# Read-only until you list folders. Quote the whole assignment if a name contains spaces.
-#Environment="EWSBRIDGE_WRITE=INBOX,Deleted Items"
 ExecStart=%h/.local/bin/ewsbridge serve
 Restart=on-failure
 RestartSec=15

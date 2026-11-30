@@ -22,11 +22,12 @@ convenient.
 
 ## 0.2: usable by others
 
-- Compatibility tested with Thunderbird, Geary, K-9/Thunderbird for Android via a tunnel, and mutt
-- A configuration file, and a `doctor` command that explains setup problems
-- Structured, privacy-safe logs
-- Recover automatically when Exchange invalidates the sync state
-- Prebuilt packages with checksums and provenance
+- [ ] Compatibility tested with Thunderbird, Geary, K-9/Thunderbird for Android via a tunnel, and mutt
+- [x] A configuration file, and a `doctor` command that explains setup problems
+- [ ] Structured, privacy-safe logs
+- [x] Recover automatically when Exchange invalidates the sync state
+- [x] Verify `COPY` after a lost response
+- [ ] Prebuilt packages with checksums and provenance
 
 ## 0.3: broader mail support
 
