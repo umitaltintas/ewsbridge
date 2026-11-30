@@ -12,12 +12,68 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
     net::{TcpListener, TcpStream},
     os::unix::fs::OpenOptionsExt,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const CAPS: &str = "IMAP4rev1 IDLE UIDPLUS MOVE SPECIAL-USE NAMESPACE UNSELECT";
 const POLL: Duration = Duration::from_secs(30);
+const POLL_STREAMING: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct Signals {
+    stop: AtomicBool,
+    live: AtomicBool,
+    changed: AtomicBool,
+}
+
+struct Watch {
+    folder: String,
+    signals: Arc<Signals>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.signals.stop.store(true, Ordering::SeqCst)
+    }
+}
+
+fn watch(app: Arc<App>, folder: String) -> Watch {
+    let signals = Arc::new(Signals::default());
+    let (s, id) = (signals.clone(), folder.clone());
+    std::thread::spawn(move || {
+        let stop = || s.stop.load(Ordering::SeqCst);
+        let mut failures = 0;
+        while !stop() && failures < 5 {
+            let t = Instant::now();
+            let r = app.ews().and_then(|mut e| {
+                let sub = e.subscribe(&id)?;
+                // Changes between the last poll and the subscription would otherwise go unnoticed.
+                s.changed.store(true, Ordering::SeqCst);
+                s.live.store(true, Ordering::SeqCst);
+                e.stream(&sub, stop, || s.changed.store(true, Ordering::SeqCst))
+            });
+            s.live.store(false, Ordering::SeqCst);
+            if stop() {
+                break;
+            }
+            if let Err(e) = r {
+                eprintln!("notifications: {e:#}");
+            }
+            failures = if t.elapsed() > POLL { 0 } else { failures + 1 };
+            for _ in 0..(5u32 << failures) {
+                if stop() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    });
+    Watch { folder, signals }
+}
 
 struct Sel {
     n: i64,
@@ -36,6 +92,7 @@ struct Sess {
     auth: bool,
     sel: Option<Sel>,
     lit: Vec<u8>,
+    watch: Option<Watch>,
 }
 
 pub fn serve(app: Arc<App>, addr: &str) -> Result<()> {
@@ -67,6 +124,7 @@ fn session(app: Arc<App>, s: TcpStream) -> Result<()> {
         auth: false,
         sel: None,
         lit: Vec::new(),
+        watch: None,
     };
     x.line(&format!("* OK [CAPABILITY {CAPS}] ewsbridge"))?;
     x.w.flush()?;
@@ -127,6 +185,10 @@ fn numbered(base: &str) -> Option<&str> {
 fn needs_tree(a: &str) -> bool {
     let base = a.split('<').next().unwrap_or(a);
     matches!(base, "BODY" | "BODYSTRUCTURE") || numbered(base).is_some()
+}
+
+fn is_structure(a: &str) -> bool {
+    matches!(a, "BODY" | "BODYSTRUCTURE")
 }
 
 fn sets_seen(a: &str) -> bool {
@@ -226,6 +288,7 @@ impl Cx<'_> {
             Key::All => true,
             Key::Never => false,
             Key::Flag(f, on) => self.r.flags.contains(f) == *on,
+            Key::Keyword(w, on) => self.r.flags.split(' ').any(|f| f.eq_ignore_ascii_case(w)) == *on,
             Key::Uid(s) => self
                 .picked
                 .get(&(s.clone(), true))
@@ -382,7 +445,9 @@ impl Sess {
             "EXPUNGE" => self.expunge(None),
             "APPEND" => self.append(arg),
             "CREATE" => self.create(arg),
-            "STORE" | "COPY" | "MOVE" | "DELETE" | "RENAME" => bail!("[NOPERM] read-only"),
+            "RENAME" => self.rename(arg),
+            "DELETE" => self.delete_folder(arg),
+            "STORE" | "COPY" | "MOVE" => bail!("[NOPERM] read-only"),
             _ => {
                 let _ = tag;
                 Ok("BAD unknown command".into())
@@ -473,11 +538,21 @@ impl Sess {
         let next = self.st.uidnext(n)?;
         let path = self.path(n)?;
         let ro = examine || Grant::check(&self.app.write, &path).is_err();
-        self.line("* FLAGS (\\Seen \\Flagged \\Answered \\Deleted \\Draft)")?;
-        self.line(if ro {
-            "* OK [PERMANENTFLAGS ()] read-only"
+        let mut words: Vec<&str> = rows
+            .iter()
+            .flat_map(|r| r.flags.split(' '))
+            .filter(|f| !f.is_empty() && !f.starts_with(['\\', '$']))
+            .collect();
+        words.sort_unstable();
+        words.dedup();
+        let words: String = words.iter().map(|w| format!(" {w}")).collect();
+        self.line(&format!(
+            "* FLAGS (\\Seen \\Flagged \\Answered \\Deleted \\Draft $Forwarded{words})"
+        ))?;
+        self.line(&if ro {
+            "* OK [PERMANENTFLAGS ()] read-only".to_string()
         } else {
-            "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Answered \\Deleted)] writable"
+            format!("* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Answered \\Deleted{words} \\*)] writable")
         })?;
         self.line(&format!("* {} EXISTS", rows.len()))?;
         self.line("* 0 RECENT")?;
@@ -535,13 +610,58 @@ impl Sess {
             "FLAGS" => (true, true),
             _ => bail!("invalid STORE mode"),
         };
+        let list = t[2..].join(" ");
+        let list = list.trim();
+        let list = list
+            .strip_prefix('(')
+            .and_then(|x| x.strip_suffix(')'))
+            .unwrap_or(list);
+        let words: Vec<String> = proto::tokens(list)
+            .into_iter()
+            .filter(|w| proto::is_keyword(w))
+            .collect();
+        let eq = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let has = |r: &Row, w: &str| r.flags.split(' ').any(|f| eq(f, w));
+        let settled = |r: &Row| {
+            words.iter().all(|w| has(r, w) == add)
+                && (!replace
+                    || r.flags
+                        .split(' ')
+                        .filter(|f| proto::is_keyword(f))
+                        .all(|f| words.iter().any(|w| eq(w, f))))
+        };
         let mut res = Ok(());
+        let todo: Vec<String> = rows
+            .iter()
+            .filter(|r| !settled(r))
+            .map(|r| r.item.clone())
+            .collect();
+        if !todo.is_empty() {
+            res = self.ews.edit_keywords(&g, &todo, |mut c| {
+                if replace {
+                    c.retain(|x| !proto::is_keyword(x) || words.iter().any(|w| eq(w, x)))
+                }
+                if add {
+                    for w in &words {
+                        if !c.iter().any(|x| eq(x, w)) {
+                            c.push(w.clone())
+                        }
+                    }
+                } else {
+                    c.retain(|x| !words.iter().any(|w| eq(w, x)))
+                }
+                c
+            });
+        }
         for (name, f) in [
             ("\\Seen", Some(Flag::Seen)),
             ("\\Flagged", Some(Flag::Flagged)),
             ("\\Answered", Some(Flag::Answered)),
             ("\\Deleted", None),
         ] {
+            if res.is_err() {
+                break;
+            }
             let has = want.iter().any(|w| w.eq_ignore_ascii_case(name));
             if !has && !replace {
                 continue;
@@ -567,16 +687,17 @@ impl Sess {
             now.iter()
                 .filter(|r| uids.binary_search(&r.uid).is_ok())
                 .all(|r| {
-                    ["\\Seen", "\\Flagged", "\\Answered", "\\Deleted"]
-                        .iter()
-                        .all(|f| {
-                            let has = want.iter().any(|w| w.eq_ignore_ascii_case(f));
-                            if !has && !replace {
-                                true
-                            } else {
-                                r.flags.contains(f) == if replace { has } else { add }
-                            }
-                        })
+                    settled(r)
+                        && ["\\Seen", "\\Flagged", "\\Answered", "\\Deleted"]
+                            .iter()
+                            .all(|f| {
+                                let has = want.iter().any(|w| w.eq_ignore_ascii_case(f));
+                                if !has && !replace {
+                                    true
+                                } else {
+                                    r.flags.contains(f) == if replace { has } else { add }
+                                }
+                            })
                 })
         })
     }
@@ -806,6 +927,101 @@ impl Sess {
         Ok("OK".into())
     }
 
+    fn movable(&mut self, name: &str) -> Result<(Grant, String, String)> {
+        let f = self.ews.folders()?;
+        self.st.set_folders(&f)?;
+        let (n, id, _) = self.find(name)?;
+        let path = self.path(n)?;
+        let g = Grant::check(&self.app.write, &path)?;
+        let folder = f.iter().find(|x| x.id == id);
+        if folder.is_none_or(|x| x.role.is_some()) {
+            bail!("[NOPERM] this folder cannot be renamed or deleted")
+        }
+        if f.iter().any(|x| x.parent == id) {
+            bail!("[NOPERM] the folder has subfolders")
+        }
+        Ok((g, id, path))
+    }
+
+    fn placed(&mut self, res: Result<()>, id: &str, path: &str) -> Result<String> {
+        let f = self.ews.folders()?;
+        self.st.set_folders(&f)?;
+        let there = self.st.find(path)?.is_some_and(|x| x.1 == id);
+        match res {
+            Err(e) if !there => {
+                if crate::ews::is_net(&e) {
+                    bail!("outcome could not be verified: {e:#}")
+                }
+                Err(e)
+            }
+            r => {
+                if let Err(e) = r {
+                    eprintln!("request failed but the desired state exists: {e:#}")
+                }
+                Ok("OK".into())
+            }
+        }
+    }
+
+    fn rename(&mut self, arg: &str) -> Result<String> {
+        let t = proto::tokens(arg);
+        if t.len() != 2 {
+            bail!("incomplete command")
+        }
+        let to = proto::from_utf7(&t[1])
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| anyhow!("invalid folder name"))?;
+        let (g, id, from) = self.movable(&t[0])?;
+        let new = Grant::check(&self.app.write, &to)?;
+        if self.find(&t[1]).is_ok() {
+            bail!("[ALREADYEXISTS] folder exists")
+        }
+        let cut = |p: &str| match p.rsplit_once('/') {
+            Some((a, b)) => (Some(a.to_string()), b.to_string()),
+            None => (None, p.to_string()),
+        };
+        let ((old_parent, old_leaf), (parent, leaf)) = (cut(&from), cut(&to));
+        if leaf.is_empty() {
+            bail!("invalid folder name")
+        }
+        let res = match (parent == old_parent, leaf == old_leaf, &parent) {
+            (true, _, _) => self.ews.rename_folder(&g, &new, &id, &leaf),
+            (_, true, Some(p)) => {
+                let to = self
+                    .st
+                    .find(p)?
+                    .ok_or_else(|| anyhow!("[NONEXISTENT] no such parent"))?;
+                self.ews.move_folder(&g, &new, &id, &to.1)
+            }
+            _ => bail!("[CANNOT] a folder can be renamed or moved into another, not both at once"),
+        };
+        self.placed(res, &id, &to)
+    }
+
+    fn delete_folder(&mut self, arg: &str) -> Result<String> {
+        let name = proto::tokens(arg).into_iter().next().unwrap_or_default();
+        let (g, id, path) = self.movable(&name)?;
+        let trash = self
+            .st
+            .folders()?
+            .into_iter()
+            .find(|f| f.1.as_deref() == Some("\\Trash"))
+            .ok_or_else(|| anyhow!("no trash folder"))?
+            .0;
+        if path.starts_with(&format!("{trash}/")) {
+            bail!("[NOPERM] folders in the trash are not deleted permanently")
+        }
+        let tg = Grant::check(&self.app.write, &trash)?;
+        let to = self.st.find(&trash)?.ok_or_else(|| anyhow!("no trash folder"))?;
+        let leaf = path.rsplit('/').next().unwrap_or(&path);
+        let target = format!("{trash}/{leaf}");
+        if self.st.find(&target)?.is_some() {
+            bail!("[ALREADYEXISTS] the trash has a folder with this name")
+        }
+        let res = self.ews.move_folder(&g, &tg, &id, &to.1);
+        self.placed(res, &id, &target)
+    }
+
     fn refresh(&mut self) -> Result<()> {
         let Some(sel) = self.sel.take() else { return Ok(()) };
         let res = self.diff(&sel);
@@ -842,13 +1058,31 @@ impl Sess {
     fn idle(&mut self) -> Result<String> {
         self.line("+ idling")?;
         self.w.flush()?;
-        self.r.get_ref().set_read_timeout(Some(POLL))?;
+        let signals = match &self.sel {
+            Some(s) => {
+                if self.watch.as_ref().is_none_or(|w| w.folder != s.id) {
+                    self.watch = Some(watch(self.app.clone(), s.id.clone()));
+                }
+                self.watch.as_ref().map(|w| w.signals.clone()).unwrap_or_default()
+            }
+            None => Default::default(),
+        };
+        self.r
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(500)))?;
         let mut b = Vec::new();
+        let mut last = Instant::now();
         let r = loop {
             match self.r.read_until(b'\n', &mut b) {
                 Ok(0) => break Err(std::io::Error::from(ErrorKind::UnexpectedEof).into()),
                 Ok(_) => break Ok("OK".to_string()),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    let live = signals.live.load(Ordering::SeqCst);
+                    let wait = if live { POLL_STREAMING } else { POLL };
+                    if !signals.changed.swap(false, Ordering::SeqCst) && last.elapsed() < wait {
+                        continue;
+                    }
+                    last = Instant::now();
                     if let Err(e) = self.refresh() {
                         if crate::ews::is_net(&e) {
                             break Err(e);
@@ -996,10 +1230,11 @@ impl Sess {
         let meta = attrs
             .iter()
             .any(|a| a == "ENVELOPE" || (a.contains("HEADER") && !needs_tree(a)));
-        let full = attrs
-            .iter()
-            .any(|a| a.contains("[]") || a.contains("TEXT") || a == "RFC822" || needs_tree(a));
-        let tree = attrs.iter().any(|a| needs_tree(a));
+        let full = attrs.iter().any(|a| {
+            a.contains("[]") || a.contains("TEXT") || a == "RFC822" || needs_tree(a) && !is_structure(a)
+        });
+        let tree = attrs.iter().any(|a| needs_tree(a) && !is_structure(a));
+        let structure = attrs.iter().any(|a| is_structure(a));
         let mark: Vec<u32> = match &self.sel {
             Some(s) if uid && !s.ro && attrs.iter().any(|a| sets_seen(a)) => self
                 .pick(set, uid)?
@@ -1027,13 +1262,22 @@ impl Sess {
                 if meta && m.is_none() {
                     continue;
                 }
-                let mut body = if full { Some(self.mime(n, val, &r)?) } else { None };
+                let mut known = match structure {
+                    true => self.st.structure(n, r.uid)?,
+                    false => None,
+                };
+                let missing = structure && known.is_none();
+                let mut body = if full || missing {
+                    Some(self.mime(n, val, &r)?)
+                } else {
+                    None
+                };
                 let blen = match &body {
                     Some(f) => f.metadata()?.len(),
                     None => 0,
                 };
                 let parsed = match &mut body {
-                    Some(f) if tree => {
+                    Some(f) if tree || missing => {
                         let mut b = Vec::new();
                         f.read_to_end(&mut b)?;
                         let p = mime::Part::parse(&b);
@@ -1041,6 +1285,11 @@ impl Sess {
                     }
                     _ => None,
                 };
+                if let (true, Some((b, p))) = (missing, &parsed) {
+                    let s = (p.structure(b, false), p.structure(b, true));
+                    self.st.set_structure(n, r.uid, &s)?;
+                    known = Some(s);
+                }
                 let mut o: Vec<u8> = format!("* {} FETCH (", i + 1).into();
                 for (k, a) in attrs.iter().enumerate() {
                     if k > 0 {
@@ -1057,8 +1306,8 @@ impl Sess {
                         }
                         "ENVELOPE" => o.extend(format!("ENVELOPE {}", m.unwrap().envelope).bytes()),
                         "BODY" | "BODYSTRUCTURE" => {
-                            let (b, p) = parsed.as_ref().unwrap();
-                            o.extend(format!("{a} {}", p.structure(b, a == "BODYSTRUCTURE")).bytes())
+                            let s = known.as_ref().unwrap();
+                            o.extend(format!("{a} {}", if a == "BODY" { &s.0 } else { &s.1 }).bytes())
                         }
                         _ => {
                             let (base, part) = a.split_once('<').map_or((a.as_str(), None), |(b, p)| {

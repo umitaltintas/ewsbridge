@@ -16,6 +16,10 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - `BODYSTRUCTURE`, MIME part fetches, and IMAP `SEARCH` including server-side body search.
 - Non-ASCII folder creation.
 - Read-only calendars over CalDAV.
+- `BODYSTRUCTURE` is stored, so it survives body cache eviction.
+- Streaming notifications in `IDLE`.
+- Categories as keywords, `\Draft` and `$Forwarded`.
+- Folder rename, move, and delete to trash.
 - Configuration file, and `ewsbridge doctor`.
 - Recovery when Exchange invalidates the sync state, keeping UIDs.
 - Outcome checks for `COPY`, and recognition of interrupted `COPY` and `APPEND` on retry.

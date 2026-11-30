@@ -31,10 +31,10 @@ convenient.
 
 ## 0.3: broader mail support
 
-- `BODYSTRUCTURE` without downloading attachments
-- Push notifications (`GetStreamingEvents`) instead of polling in `IDLE`
-- Keywords mapped to Exchange categories, `\Draft` and `$Forwarded`
-- Folder rename, and delete to trash
+- Stored `BODYSTRUCTURE` (done)
+- Push notifications (`GetStreamingEvents`) instead of polling in `IDLE` (done)
+- Keywords mapped to Exchange categories, `\Draft` and `$Forwarded` (done)
+- Folder rename, and delete to trash (done)
 - Read-only calendars over CalDAV (done)
 - Kerberos and shared mailboxes
 

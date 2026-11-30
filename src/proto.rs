@@ -267,6 +267,15 @@ pub fn utf7(s: &str) -> String {
     o
 }
 
+/// Keywords that mail clients set by themselves must not become visible Exchange categories.
+pub fn is_keyword(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() < 256
+        && s.bytes()
+            .all(|c| c.is_ascii_graphic() && !b"(){%*\"\\]$".contains(&c))
+        && !["junk", "nonjunk", "notjunk"].contains(&s.to_ascii_lowercase().as_str())
+}
+
 pub fn tokens(s: &str) -> Vec<String> {
     let (mut v, mut cur, mut depth, mut q, mut had) = (Vec::new(), String::new(), 0i32, false, false);
     let mut it = s.chars();

@@ -16,6 +16,7 @@ mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
 | `src/search.rs` | SEARCH parser |
 | `src/proto.rs` | IMAP text formats |
 | `src/config.rs`, `src/doctor.rs` | Settings and setup checks |
+| `src/dav.rs`, `src/ics.rs` | Read-only CalDAV server, iCalendar output |
 | `src/cache.rs` | Size-bounded body cache |
 
 ## Rules the code must keep
@@ -41,6 +42,13 @@ mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
   Message-ID, partly completed copies, and `APPEND` with changed content are not covered.
 - A send whose response is lost, and which left no sent copy, is reported as unknown. Sending
   it again may duplicate it. The outbox remembers messages for a day.
+- `BODYSTRUCTURE` downloads the message once; the result is stored, except for drafts.
+- IMAP keywords are Exchange categories. Categories that are not IMAP atoms are invisible but
+  preserved, and `Junk`, `NonJunk` and `$` keywords are ignored. Adding or removing one
+  rewrites the category list, so a change made elsewhere in the same second can be lost.
+  `$Forwarded` is read-only.
+- Folders can be renamed, moved, or deleted to the trash if both names are allowlisted and
+  there are no subfolders.
 - `BODY` and `TEXT` searches match what the Exchange server's own search matches.
 - `Resent-*` messages and non-ASCII addresses are refused.
 - NTLM rests on MD4, DES-era primitives and HMAC-MD5. It is required for interoperability
@@ -49,4 +57,5 @@ mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
   allowlisted folders. There is no defense against malware running as the same user.
 - A response is held in memory while downloading, so peak memory follows the largest message.
 - `\Deleted` is local until `EXPUNGE`, and unread/flag changes made elsewhere are noticed
-  on `NOOP` or every 30 seconds in `IDLE`.
+  on `NOOP` or in `IDLE`: within seconds through streaming notifications, or every 30 seconds
+  if the server does not offer them.

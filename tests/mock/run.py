@@ -48,6 +48,9 @@ class Exchange:
         self.items, self.log, self.delivered, self.calls = {}, [], [], []
         self.fault = None
         self.extra = {}
+        self.parents = {}
+        self.streams = 0
+        self.push = threading.Event()
         self.down = False
         self.logins = 0
         self.events, self.limit, self.version = {}, 1000, 1
@@ -91,7 +94,7 @@ class Exchange:
                 + "</m:FindFolderResponseMessage>"
             )
         return "".join(
-            f'<t:Folder><t:FolderId Id="{escape(i)}"/><t:ParentFolderId Id="root"/><t:FolderClass>IPF.Note'
+            f'<t:Folder><t:FolderId Id="{escape(i)}"/><t:ParentFolderId Id="{self.parents.get(i, "root")}"/><t:FolderClass>IPF.Note'
             f"</t:FolderClass><t:DisplayName>{escape(n)}</t:DisplayName></t:Folder>"
             for i, n in {**FOLDERS, **self.extra}.items()
         )
@@ -118,13 +121,39 @@ class Exchange:
                 changes += (
                     f'<t:{tag}><t:Message><t:ItemId Id="{i}"/><t:Size>{len(self.items[i]["mime"])}</t:Size>'
                     f"<t:DateTimeReceived>{self.items[i].get('date', '2026-01-01T00:00:00Z')}</t:DateTimeReceived>"
-                    f"<t:IsRead>{read}</t:IsRead></t:Message></t:{tag}>"
+                    f"<t:IsRead>{read}</t:IsRead>{self.marks(self.items[i])}</t:Message></t:{tag}>"
                 )
         return (
             f"<m:SyncFolderItemsResponseMessage {OK}<m:SyncState>{len(self.log)}</m:SyncState>"
             "<m:IncludesLastItemInRange>true</m:IncludesLastItemInRange>"
             f"<m:Changes>{changes}</m:Changes></m:SyncFolderItemsResponseMessage>"
         )
+
+    def marks(self, x):
+        c = "".join(f"<t:String>{escape(c)}</t:String>" for c in x.get("cats", []))
+        out = f"<t:Categories>{c}</t:Categories>" if c else ""
+        out += "<t:IsDraft>true</t:IsDraft>" if x.get("draft") else ""
+        if "verb" in x:
+            out += f'<t:ExtendedProperty><t:ExtendedFieldURI PropertyTag="0x1081"/><t:Value>{x["verb"]}</t:Value></t:ExtendedProperty>'
+        return out
+
+    def Subscribe(self, body):
+        if self.fault == "nostream":
+            return '<m:SubscribeResponseMessage ResponseClass="Error"><m:ResponseCode>ErrorX</m:ResponseCode></m:SubscribeResponseMessage>'
+        return f"<m:SubscribeResponseMessage {OK}<m:SubscriptionId>s1</m:SubscriptionId></m:SubscribeResponseMessage>"
+
+    def UpdateFolder(self, body):
+        self.extra[re.search(r'<t:FolderId Id="(.*?)"', body)[1]] = unescape(re.search(r"<t:DisplayName>(.*?)<", body)[1])
+        if self.fault == "lose-after":
+            raise ConnectionError
+        return f'<m:UpdateFolderResponseMessage {OK}<t:FolderId Id="x"/></m:UpdateFolderResponseMessage>'
+
+    def MoveFolder(self, body):
+        to, i = re.findall(r'<t:FolderId Id="(.*?)"', body)
+        if self.fault == "lose-before":
+            raise ConnectionError
+        self.parents[i] = to
+        return f'<m:MoveFolderResponseMessage {OK}<t:FolderId Id="{i}"/></m:MoveFolderResponseMessage>'
 
     def view(self, body):
         start, end = re.search(r'StartDate="(.*?)" EndDate="(.*?)"', body).groups()
@@ -164,6 +193,12 @@ class Exchange:
         out = ""
         for i in re.findall(r'<t:ItemId Id="(\w+)"', body):
             mime = self.items[i]["mime"]
+            if "item:Categories" in body:
+                out += (
+                    f'<m:GetItemResponseMessage {OK}<m:Items><t:Message><t:ItemId Id="{i}"/>'
+                    f"{self.marks(self.items[i])}</t:Message></m:Items></m:GetItemResponseMessage>"
+                )
+                continue
             if "IncludeMimeContent" in body:
                 inner = f"<t:MimeContent>{base64.b64encode(mime).decode()}</t:MimeContent>"
             else:
@@ -195,6 +230,16 @@ class Exchange:
 
     def UpdateItem(self, body):
         ids = re.findall(r'<t:ItemId Id="(\w+)"', body)
+        if "item:Categories" in body:
+            for part in body.split("<t:ItemChange>")[1:]:
+                i = re.search(r'<t:ItemId Id="(\w+)"', part)[1]
+                self.items[i]["cats"] = [unescape(c) for c in re.findall(r"<t:String>(.*?)<", part)]
+                self.log.append((self.items[i]["folder"], i))
+            if self.fault == "lose-after":
+                raise ConnectionError
+            return "".join(
+                f'<m:UpdateItemResponseMessage {OK}<t:ItemId Id="{i}"/></m:UpdateItemResponseMessage>' for i in ids
+            )
         for i in ids:
             self.items[i]["read"] = "<t:IsRead>true" in body
             self.log.append((self.items[i]["folder"], i))
@@ -284,6 +329,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def stream(self):
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        EX.streams += 1
+        try:
+            while True:
+                hit = EX.push.wait(0.2)
+                EX.push.clear()
+                for x in ("<t:NewMailEvent><t:TimeS", "tamp>x</t:TimeStamp>") if hit else ("<m:OK/>",):
+                    self.wfile.write(f"{len(x):x}\r\n{x}\r\n".encode())
+                    self.wfile.flush()
+        except OSError:
+            self.close_connection = True
+        finally:
+            EX.streams -= 1
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
         auth = self.headers.get("Authorization", "")
@@ -297,6 +359,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.authed:
             value = f"NTLM {CHALLENGE}" if kind == 1 else "NTLM"
             return self.reply(401, headers=[("WWW-Authenticate", value)])
+        if "<m:GetStreamingEvents>" in body:
+            return self.stream()
         try:
             x = EX.handle(body)
         except ConnectionError:
@@ -936,6 +1000,114 @@ def calendar(b):
     EX.reset()
 
 
+def flags(b):
+    print("# keywords and structure cache")
+    EX.fault = None
+    i = EX.add("inbox", mail("k1"))
+    EX.items[i].update(cats=["Work", "Two words", "Junk"], draft=False, verb=104)
+    d = EX.add("inbox", mail("k2"))
+    EX.items[d]["draft"] = True
+    c = b.imap()
+    c.select("INBOX")
+    uids = [u.decode() for u in c.uid("SEARCH", "ALL")[1][0].split()[-2:]]
+
+    def got(u):
+        return set(re.search(rb"FLAGS \((.*?)\)", c.uid("FETCH", u, "(FLAGS)")[1][0])[1].decode().split())
+
+    check("categories, forwarded and draft are shown", (got(uids[0]), got(uids[1])) == ({"Work", "$Forwarded"}, {"\\Draft"}), (got(uids[0]), got(uids[1])))
+    c.uid("STORE", uids[0], "+FLAGS", "(Later NonJunk $label1 work)")
+    check("a keyword is added, client markers and duplicates are not", EX.items[i]["cats"] == ["Work", "Two words", "Junk", "Later"], EX.items[i]["cats"])
+    c.uid("STORE", uids[0], "-FLAGS", "(WORK)")
+    check("a keyword is removed", EX.items[i]["cats"] == ["Two words", "Junk", "Later"], EX.items[i]["cats"])
+    EX.items[i]["cats"].append("Elsewhere")
+    c.uid("STORE", uids[0], "+FLAGS", "(More)")
+    check("concurrent changes survive", EX.items[i]["cats"] == ["Two words", "Junk", "Later", "Elsewhere", "More"])
+    EX.fault = "lose-after"
+    r = c.uid("STORE", uids[0], "FLAGS", "(Only)")[0]
+    EX.fault = None
+    check("replacing keeps what IMAP cannot show", r == "OK" and EX.items[i]["cats"] == ["Two words", "Junk", "Only"], (r, EX.items[i]["cats"]))
+    check("search by keyword", c.uid("SEARCH", "KEYWORD only")[1][0].decode() == uids[0])
+    check("search is exact", not c.uid("SEARCH", "KEYWORD Onl")[1][0])
+    check("search drafts", uids[1] in c.uid("SEARCH", "DRAFT")[1][0].decode().split())
+    EX.calls.clear()
+    c.uid("STORE", uids[0], "+FLAGS", "(Only)")
+    check("an unchanged keyword writes nothing", "UpdateItem" not in EX.calls, EX.calls)
+    c.select("Drafts", readonly=True)
+    c.select("INBOX")
+    first = c.uid("FETCH", uids[0], "(BODYSTRUCTURE)")[1]
+    for f in os.listdir(f"{b.data}/cache"):
+        os.remove(f"{b.data}/cache/{f}")
+    EX.calls.clear()
+    again = c.uid("FETCH", uids[0], "(BODYSTRUCTURE)")[1]
+    check("BODYSTRUCTURE is kept without the body", first == again and "GetItem" not in EX.calls, EX.calls)
+    both = c.uid("FETCH", uids[0], "(BODY BODYSTRUCTURE BODY.PEEK[1])")[1]
+    check("and combines with parts", b"hello" in both[0][1] and b"BODYSTRUCTURE" in both[0][0], both)
+
+
+def push(b):
+    print("# notifications")
+    c = b.imap()
+    c.select("INBOX")
+
+    def idle(act, limit):
+        c.send(b"x IDLE\r\n")
+        c.readline()
+        act()
+        c.sock.settimeout(limit)
+        t = time.time()
+        line = b""
+        try:
+            line = c.readline()
+        except TimeoutError:
+            pass
+        c.sock.settimeout(60)
+        return line, time.time() - t
+
+    def arrive():
+        end = time.time() + 10
+        while not EX.streams and time.time() < end:
+            time.sleep(0.05)
+        time.sleep(1.5)
+        EX.add("inbox", mail("push"))
+        EX.push.set()
+
+    line, t = idle(arrive, 10)
+    check("new mail arrives at once", b"EXISTS" in line and t < 5, (line, t, EX.streams))
+    c.sock.shutdown(socket.SHUT_RDWR)
+    end = time.time() + 10
+    while EX.streams and time.time() < end:
+        time.sleep(0.1)
+    check("the stream ends with the session", EX.streams == 0)
+
+
+def moves(b):
+    print("# renaming and deleting folders")
+    c = b.imap()
+    c.create("one")
+    check("rename needs both names allowed", c.rename("one", "other")[0] == "NO" and "other" not in EX.extra.values())
+    EX.fault = "lose-after"
+    r = c.rename("one", "two")[0]
+    EX.fault = None
+    check("rename, response lost", r == "OK" and "two" in EX.extra.values() and "one" not in EX.extra.values(), r)
+    check("special folders are refused", c.delete("INBOX")[0] == "NO" and c.rename("Trash", "two")[0] == "NO")
+    i = next(k for k, v in EX.extra.items() if v == "two")
+    EX.fault = "lose-before"
+    try:
+        r = c.delete("two")[0]
+    except imaplib.IMAP4.abort:
+        r = "abort"
+    EX.fault = None
+    check("a failed delete is not reported as done", r != "OK" and i not in EX.parents, r)
+    c = b.imap()
+    r = c.delete("two")
+    check("delete moves to the trash", r[0] == "OK" and EX.parents.get(i) == "deleteditems", r)
+    check("but never out of it", c.delete("Trash/two")[0] == "NO" and "DeleteFolder" not in EX.calls)
+    EX.extra["kid"] = "kid"
+    c.create("one")
+    EX.parents["kid"] = next(k for k, v in EX.extra.items() if v == "one")
+    check("a folder with subfolders is refused", c.delete("one")[0] == "NO")
+
+
 def main(binary):
     global PORT
     binary = os.path.abspath(binary)
@@ -956,7 +1128,7 @@ def main(binary):
         server.socket = ctx.wrap_socket(server.socket, server_side=True)
         PORT = server.server_address[1]
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        b = Bridge(binary, tmp, PORT, write="INBOX,Trash,Ünï")
+        b = Bridge(binary, tmp, PORT, write="INBOX,Trash,Ünï,one,two,Trash/two")
         try:
             try:
                 b.imap()
@@ -969,6 +1141,9 @@ def main(binary):
             folders(b)
             recovery(b)
             copies(b)
+            flags(b)
+            push(b)
+            moves(b)
             calendar(b)
             disabled(binary, tmp)
             outage(binary, tmp)

@@ -328,6 +328,32 @@ def tests(proxy, port, direct):
     run(lambda: move(c, ",".join(pair), B))
     check("one of two already moved", where(42)[0] == {B: 1} == where(43)[0] and not set(pair) & set(uids(c)))
 
+    print("# keywords, structure, notifications")
+    n = put(50)
+    c = opened(A)
+    c.uid("STORE", n, "+FLAGS", "(ewsbridge-word Second)")
+    c = opened(A)
+    got = str(c.uid("FETCH", n, "(FLAGS)")[1])
+    check("keywords reach the server", "ewsbridge-word" in got and "Second" in got, got)
+    check("keyword search", n in c.uid("SEARCH", "KEYWORD ewsbridge-word")[1][0].decode().split())
+    c.uid("STORE", n, "-FLAGS", "(ewsbridge-word Second)")
+    c = opened(A)
+    check("keywords are removed", "ewsbridge-word" not in str(c.uid("FETCH", n, "(FLAGS)")[1]))
+    check("structure", c.uid("FETCH", n, "(BODYSTRUCTURE)") == c.uid("FETCH", n, "(BODYSTRUCTURE)"))
+    c.send(b"x IDLE\r\n")
+    c.readline()
+    time.sleep(8)
+    c.sock.settimeout(25)
+    threading.Timer(1, lambda: put(51)).start()
+    t = time.time()
+    try:
+        line = c.readline()
+    except TimeoutError:
+        line = b""
+    check("new mail is announced within seconds", b"EXISTS" in line and time.time() - t < 15, (line, time.time() - t))
+    print(f"     announced after {time.time() - t - 1:.1f} s")
+    c.sock.settimeout(60)
+
     after = snapshot()
     check("INBOX is untouched", all(after.get(k) == v for k, v in inbox.items()))
     c = connect(port)

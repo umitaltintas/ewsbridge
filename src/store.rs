@@ -73,7 +73,7 @@ impl Store {
     pub fn open(p: &Path) -> Result<Self> {
         static OPEN: Mutex<()> = Mutex::new(());
         let _g = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-        let db = Connection::open(p)?;
+        let mut db = Connection::open(p)?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.execute_batch("PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS folder(n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, path TEXT, role TEXT,
@@ -86,6 +86,19 @@ impl Store {
         if db.prepare("SELECT deleted FROM msg LIMIT 0").is_err() {
             db.execute_batch("ALTER TABLE msg ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")?
         }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.prepare("SELECT keywords FROM msg LIMIT 0").is_err() {
+            // Forgetting the sync state makes the next sync fill the new columns. UIDs are kept.
+            tx.execute_batch(
+                "ALTER TABLE msg ADD COLUMN keywords TEXT NOT NULL DEFAULT '';
+                ALTER TABLE msg ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE msg ADD COLUMN draft INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE msg ADD COLUMN body TEXT;
+                ALTER TABLE msg ADD COLUMN bodystructure TEXT;
+                UPDATE folder SET state='';",
+            )?
+        }
+        tx.commit()?;
         Ok(Self { db })
     }
 
@@ -272,14 +285,20 @@ impl Store {
                     size,
                     flagged,
                     answered,
+                    forwarded,
+                    draft,
+                    keywords,
                 } => {
                     let k = tx.execute(
-                        "UPDATE msg SET read=?3, flagged=?4, answered=?5 WHERE folder=?1 AND item=?2",
-                        params![n, id, read, flagged, answered],
+                        "UPDATE msg SET read=?3, flagged=?4, answered=?5, forwarded=?6, draft=?7, keywords=?8,
+                            body=CASE WHEN ?7 THEN NULL ELSE body END,
+                            bodystructure=CASE WHEN ?7 THEN NULL ELSE bodystructure END
+                            WHERE folder=?1 AND item=?2",
+                        params![n, id, read, flagged, answered, forwarded, draft, keywords],
                     )?;
                     if k == 0 {
-                        tx.execute("INSERT INTO msg(folder,uid,item,received,size,read,flagged,answered) VALUES(?,?,?,?,?,?,?,?)",
-                            params![n, next, id, received, i64::try_from(size)?, read, flagged, answered])?;
+                        tx.execute("INSERT INTO msg(folder,uid,item,received,size,read,flagged,answered,forwarded,draft,keywords) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                            params![n, next, id, received, i64::try_from(size)?, read, flagged, answered, forwarded, draft, keywords])?;
                         next += 1;
                     }
                 }
@@ -303,7 +322,7 @@ impl Store {
     }
 
     pub fn rows(&self, n: i64) -> Result<Vec<Row>> {
-        let mut s = self.db.prepare("SELECT uid,item,received,size,read,flagged,answered,deleted FROM msg WHERE folder=? ORDER BY uid")?;
+        let mut s = self.db.prepare("SELECT uid,item,received,size,read,flagged,answered,deleted,draft,forwarded,keywords FROM msg WHERE folder=? ORDER BY uid")?;
         Ok(s.query_map([n], |r| {
             let mut f = Vec::new();
             if r.get::<_, bool>(4)? {
@@ -318,6 +337,14 @@ impl Store {
             if r.get::<_, bool>(7)? {
                 f.push("\\Deleted")
             }
+            if r.get::<_, bool>(8)? {
+                f.push("\\Draft")
+            }
+            if r.get::<_, bool>(9)? {
+                f.push("$Forwarded")
+            }
+            let keywords: String = r.get(10)?;
+            f.extend(keywords.split_ascii_whitespace());
             Ok(Row {
                 uid: r.get(0)?,
                 item: r.get(1)?,
@@ -327,6 +354,25 @@ impl Store {
             })
         })?
         .collect::<Result<_, _>>()?)
+    }
+
+    pub fn structure(&self, n: i64, uid: u32) -> Result<Option<(String, String)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT body, bodystructure FROM msg WHERE folder=? AND uid=? AND body IS NOT NULL AND bodystructure IS NOT NULL",
+                params![n, uid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn set_structure(&self, n: i64, uid: u32, s: &(String, String)) -> Result<()> {
+        self.db.execute(
+            "UPDATE msg SET body=?3, bodystructure=?4 WHERE folder=?1 AND uid=?2 AND draft=0",
+            params![n, uid, s.0, s.1],
+        )?;
+        Ok(())
     }
 
     pub fn set_deleted(&self, n: i64, uid: u32, on: bool) -> Result<()> {
@@ -414,6 +460,9 @@ mod tests {
             size: 0,
             flagged: false,
             answered: false,
+            forwarded: false,
+            draft: false,
+            keywords: String::new(),
         }
     }
     fn ids(v: &[Change]) -> Vec<&str> {

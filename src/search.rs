@@ -13,6 +13,7 @@ pub enum Field {
 pub enum Key {
     All,
     Flag(&'static str, bool),
+    Keyword(String, bool),
     Uid(String),
     Seq(String),
     Date(std::cmp::Ordering, bool, String),
@@ -65,18 +66,10 @@ impl Key {
         let k = x.to_ascii_uppercase();
         let mut arg = || it.next().ok_or_else(|| anyhow!("incomplete search"));
         Ok(match k.as_str() {
-            "ALL" | "OLD" | "UNDRAFT" | "UNKEYWORD" => {
-                if k == "UNKEYWORD" {
-                    arg()?;
-                }
-                Key::All
-            }
-            "NEW" | "RECENT" | "DRAFT" | "KEYWORD" => {
-                if k == "KEYWORD" {
-                    arg()?;
-                }
-                Key::Never
-            }
+            "ALL" | "OLD" => Key::All,
+            "NEW" | "RECENT" => Key::Never,
+            "KEYWORD" | "UNKEYWORD" => Key::Keyword(arg()?, k == "KEYWORD"),
+            "DRAFT" | "UNDRAFT" => Key::Flag("\\Draft", k == "DRAFT"),
             "SEEN" | "UNSEEN" => Key::Flag("\\Seen", k == "SEEN"),
             "FLAGGED" | "UNFLAGGED" => Key::Flag("\\Flagged", k == "FLAGGED"),
             "ANSWERED" | "UNANSWERED" => Key::Flag("\\Answered", k == "ANSWERED"),

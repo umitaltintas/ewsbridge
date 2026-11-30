@@ -23,13 +23,16 @@ enum Op {
     DeleteItem,
     CreateItem,
     CreateFolder,
+    UpdateFolder,
+    MoveFolder,
+    Subscribe,
 }
 
 impl Op {
     fn writes(self) -> bool {
         !matches!(
             self,
-            Op::FindFolder | Op::GetFolder | Op::SyncFolderItems | Op::GetItem | Op::FindItem
+            Op::FindFolder | Op::GetFolder | Op::SyncFolderItems | Op::GetItem | Op::FindItem | Op::Subscribe
         )
     }
 }
@@ -101,6 +104,9 @@ pub enum Change {
         size: u64,
         flagged: bool,
         answered: bool,
+        forwarded: bool,
+        draft: bool,
+        keywords: String,
     },
     Read {
         id: String,
@@ -198,6 +204,18 @@ fn attr_id(n: Node, name: &str) -> String {
         .to_string()
 }
 
+fn categories(item: Node) -> Vec<String> {
+    local_names(item, "Categories")
+        .filter_map(|c| c.text().map(String::from))
+        .collect()
+}
+fn local_names<'a>(n: Node<'a, 'a>, name: &'static str) -> impl Iterator<Item = Node<'a, 'a>> {
+    n.children()
+        .filter(move |c| c.tag_name().name() == name)
+        .flat_map(|c| c.children())
+        .filter(|c| c.tag_name().name() == "String")
+}
+
 fn sanitize(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -280,6 +298,12 @@ fn code<'a>(n: Node<'a, 'a>) -> String {
     text(n, "ResponseCode")
 }
 
+fn envelope(name: &str, attrs: &str, body: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Header><t:RequestServerVersion Version="Exchange2013_SP1"/></s:Header><s:Body><m:{name}{attrs}>{body}</m:{name}></s:Body></s:Envelope>"#
+    )
+}
+
 impl Ews {
     pub fn new(cfg: Config) -> Result<Self> {
         Ok(Self {
@@ -289,26 +313,17 @@ impl Ews {
         })
     }
 
-    fn call(&mut self, op: Op, attrs: &str, body: &str) -> Result<String> {
-        Ok(sanitize(&String::from_utf8_lossy(
-            &self.call_raw(op, attrs, body)?,
-        )))
-    }
-
-    fn call_raw(&mut self, op: Op, attrs: &str, body: &str) -> Result<Vec<u8>> {
+    fn blocked(&self) -> Result<()> {
         if self.cfg.lock_file.exists() {
             bail!(
                 "login is blocked ({}) because the password was rejected; update it, then delete that file",
                 self.cfg.lock_file.display()
             );
         }
-        let name = format!("{op:?}");
-        let soap = format!(
-            r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Header><t:RequestServerVersion Version="Exchange2013_SP1"/></s:Header><s:Body><m:{name}{attrs}>{body}</m:{name}></s:Body></s:Envelope>"#
-        );
-        let mut out = Vec::new();
-        let write = op.writes();
-        let stale = self.last.elapsed() > Duration::from_secs(20);
+        Ok(())
+    }
+
+    fn setup(&mut self) -> Result<()> {
         let e = &mut self.easy;
         e.reset();
         e.url(&self.cfg.url)?;
@@ -324,6 +339,99 @@ impl Ews {
             e.connect_to(l)?;
         }
         e.connect_timeout(Duration::from_secs(20))?;
+        Ok(())
+    }
+
+    pub fn subscribe(&mut self, folder: &str) -> Result<String> {
+        let events: String = [
+            "NewMailEvent",
+            "CreatedEvent",
+            "DeletedEvent",
+            "ModifiedEvent",
+            "MovedEvent",
+            "CopiedEvent",
+        ]
+        .iter()
+        .map(|e| format!("<t:EventType>{e}</t:EventType>"))
+        .collect();
+        let x = self.call(Op::Subscribe, "", &format!(r#"<m:StreamingSubscriptionRequest><t:FolderIds><t:FolderId Id="{}"/></t:FolderIds><t:EventTypes>{events}</t:EventTypes></m:StreamingSubscriptionRequest>"#, esc(folder)))?;
+        let doc = Document::parse(&x)?;
+        check(&doc)?;
+        Self::succeeded(&doc, Op::Subscribe)?;
+        doc.descendants()
+            .find(|n| n.tag_name().name() == "SubscriptionId")
+            .and_then(|n| n.text())
+            .map(String::from)
+            .context("no SubscriptionId")
+    }
+
+    /// Waits for events until the server ends the connection, `stop` returns true, or an error.
+    pub fn stream(&mut self, id: &str, stop: impl Fn() -> bool, mut event: impl FnMut()) -> Result<()> {
+        self.blocked()?;
+        let soap = envelope(
+            "GetStreamingEvents",
+            "",
+            &format!(
+                "<m:SubscriptionIds><t:SubscriptionId>{}</t:SubscriptionId></m:SubscriptionIds><m:ConnectionTimeout>29</m:ConnectionTimeout>",
+                esc(id)
+            ),
+        );
+        self.setup()?;
+        let e = &mut self.easy;
+        e.progress(true)?;
+        e.low_speed_limit(1)?;
+        e.low_speed_time(Duration::from_secs(180))?;
+        e.post(true)?;
+        e.post_fields_copy(soap.as_bytes())?;
+        let mut h = List::new();
+        h.append("Content-Type: text/xml; charset=utf-8")?;
+        h.append("Expect:")?;
+        e.http_headers(h)?;
+        let (mut tail, mut bad) = (Vec::new(), false);
+        {
+            let mut t = e.transfer();
+            t.progress_function(|_, _, _, _| !stop())?;
+            t.write_function(|d| {
+                tail.extend_from_slice(d);
+                bad |= find(&tail, b"ResponseClass=\"Error\"").is_some() || find(&tail, b"Fault>").is_some();
+                let hit = find(&tail, b"TimeStamp>").is_some();
+                if hit && !bad {
+                    event()
+                }
+                let keep = if hit { 0 } else { tail.len().min(40) };
+                tail.drain(..tail.len() - keep);
+                Ok(d.len())
+            })?;
+            match t.perform() {
+                Err(e) if e.is_aborted_by_callback() => return Ok(()),
+                r => r?,
+            }
+        }
+        match e.response_code()? {
+            200 if !bad => Ok(()),
+            401 => {
+                std::fs::write(&self.cfg.lock_file, "401\n")?;
+                bail!("Exchange rejected the login (401)")
+            }
+            c => bail!("GetStreamingEvents failed (HTTP {c})"),
+        }
+    }
+
+    fn call(&mut self, op: Op, attrs: &str, body: &str) -> Result<String> {
+        Ok(sanitize(&String::from_utf8_lossy(
+            &self.call_raw(op, attrs, body)?,
+        )))
+    }
+
+    fn call_raw(&mut self, op: Op, attrs: &str, body: &str) -> Result<Vec<u8>> {
+        self.blocked()?;
+        let name = format!("{op:?}");
+        let soap = envelope(&name, attrs, body);
+        let mut out = Vec::new();
+        let write = op.writes();
+        let stale = self.last.elapsed() > Duration::from_secs(20);
+        self.setup()?;
+        let e = &mut self.easy;
         e.low_speed_limit(1)?;
         e.low_speed_time(Duration::from_secs(60))?;
         e.accept_encoding("gzip")?;
@@ -452,7 +560,7 @@ impl Ews {
             format!("<m:SyncState>{}</m:SyncState>", esc(state))
         };
         let x = self.call(Op::SyncFolderItems, "", &format!(
-            r#"<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:DateTimeReceived"/><t:FieldURI FieldURI="item:Size"/><t:FieldURI FieldURI="message:IsRead"/><t:ExtendedFieldURI PropertyTag="0x1090" PropertyType="Integer"/><t:ExtendedFieldURI PropertyTag="0x1081" PropertyType="Integer"/></t:AdditionalProperties></m:ItemShape><m:SyncFolderId><t:FolderId Id="{}"/></m:SyncFolderId>{st}<m:MaxChangesReturned>512</m:MaxChangesReturned>"#, esc(folder)))?;
+            r#"<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:DateTimeReceived"/><t:FieldURI FieldURI="item:Size"/><t:FieldURI FieldURI="message:IsRead"/><t:FieldURI FieldURI="item:IsDraft"/><t:FieldURI FieldURI="item:Categories"/><t:ExtendedFieldURI PropertyTag="0x1090" PropertyType="Integer"/><t:ExtendedFieldURI PropertyTag="0x1081" PropertyType="Integer"/></t:AdditionalProperties></m:ItemShape><m:SyncFolderId><t:FolderId Id="{}"/></m:SyncFolderId>{st}<m:MaxChangesReturned>512</m:MaxChangesReturned>"#, esc(folder)))?;
         let doc = Document::parse(&x)?;
         check(&doc)?;
         let m = doc
@@ -487,6 +595,13 @@ impl Ews {
                             size: text(i, "Size").parse().unwrap_or(0),
                             flagged: ext("0x1090") == "2",
                             answered: matches!(ext("0x1081").as_str(), "102" | "103"),
+                            forwarded: ext("0x1081") == "104",
+                            draft: text(i, "IsDraft") == "true",
+                            keywords: categories(i)
+                                .into_iter()
+                                .filter(|c| crate::proto::is_keyword(c))
+                                .collect::<Vec<_>>()
+                                .join(" "),
                         });
                     }
                     "ReadFlagChange" => ch.push(Change::Read {
@@ -858,6 +973,69 @@ impl Ews {
             Self::all(&x, Op::UpdateItem, ch.len())?;
         }
         Ok(())
+    }
+
+    pub fn edit_keywords(
+        &mut self,
+        _g: &Grant,
+        ids: &[String],
+        edit: impl Fn(Vec<String>) -> Vec<String>,
+    ) -> Result<()> {
+        for ch in ids.chunks(50) {
+            let x = self.items(ch, r#"<t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:Categories"/></t:AdditionalProperties>"#)?;
+            let doc = Document::parse(&x)?;
+            check(&doc)?;
+            let mut changes = String::new();
+            let mut n = 0;
+            for m in doc
+                .descendants()
+                .filter(|n| n.tag_name().name() == "GetItemResponseMessage")
+            {
+                if code(m) != "NoError" {
+                    bail!("GetItem: {}", code(m))
+                }
+                let i = local(m, "Items")
+                    .and_then(|n| n.children().find(|c| c.is_element()))
+                    .context("GetItem: no item")?;
+                let old = categories(i);
+                let new = edit(old.clone());
+                if new == old {
+                    continue;
+                }
+                let field = r#"<t:FieldURI FieldURI="item:Categories"/>"#;
+                let update = if new.is_empty() {
+                    format!("<t:DeleteItemField>{field}</t:DeleteItemField>")
+                } else {
+                    let l: String = new
+                        .iter()
+                        .map(|c| format!("<t:String>{}</t:String>", esc(c)))
+                        .collect();
+                    format!(
+                        "<t:SetItemField>{field}<t:Message><t:Categories>{l}</t:Categories></t:Message></t:SetItemField>"
+                    )
+                };
+                changes += &format!(
+                    r#"<t:ItemChange><t:ItemId Id="{}"/><t:Updates>{update}</t:Updates></t:ItemChange>"#,
+                    esc(&attr_id(i, "ItemId"))
+                );
+                n += 1;
+            }
+            if n > 0 {
+                let x = self.call(Op::UpdateItem, r#" MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite" SuppressReadReceipts="true""#, &format!("<m:ItemChanges>{changes}</m:ItemChanges>"))?;
+                Self::all(&x, Op::UpdateItem, n)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn rename_folder(&mut self, _old: &Grant, _new: &Grant, id: &str, name: &str) -> Result<()> {
+        let x = self.call(Op::UpdateFolder, "", &format!(r#"<m:FolderChanges><t:FolderChange><t:FolderId Id="{}"/><t:Updates><t:SetFolderField><t:FieldURI FieldURI="folder:DisplayName"/><t:Folder><t:DisplayName>{}</t:DisplayName></t:Folder></t:SetFolderField></t:Updates></t:FolderChange></m:FolderChanges>"#, esc(id), esc(name)))?;
+        Self::all(&x, Op::UpdateFolder, 1).map(|_| ())
+    }
+
+    pub fn move_folder(&mut self, _old: &Grant, _new: &Grant, id: &str, to: &str) -> Result<()> {
+        let x = self.call(Op::MoveFolder, "", &format!(r#"<m:ToFolderId><t:FolderId Id="{}"/></m:ToFolderId><m:FolderIds><t:FolderId Id="{}"/></m:FolderIds>"#, esc(to), esc(id)))?;
+        Self::all(&x, Op::MoveFolder, 1).map(|_| ())
     }
 
     pub fn transfer(
