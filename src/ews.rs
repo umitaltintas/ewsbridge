@@ -23,13 +23,16 @@ enum Op {
     DeleteItem,
     CreateItem,
     CreateFolder,
+    UpdateFolder,
+    MoveFolder,
+    Subscribe,
 }
 
 impl Op {
     fn writes(self) -> bool {
         !matches!(
             self,
-            Op::FindFolder | Op::GetFolder | Op::SyncFolderItems | Op::GetItem | Op::FindItem
+            Op::FindFolder | Op::GetFolder | Op::SyncFolderItems | Op::GetItem | Op::FindItem | Op::Subscribe
         )
     }
 }
@@ -101,6 +104,9 @@ pub enum Change {
         size: u64,
         flagged: bool,
         answered: bool,
+        forwarded: bool,
+        draft: bool,
+        keywords: String,
     },
     Read {
         id: String,
@@ -115,6 +121,46 @@ pub enum Change {
 pub struct Addr {
     pub name: String,
     pub email: String,
+}
+
+pub const MAX_VIEW_DAYS: i64 = 366 * 6;
+const VIEW_DAYS: i64 = 60;
+
+pub struct Calendar {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Attendee {
+    pub name: String,
+    pub email: String,
+    pub response: String,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Appointment {
+    pub id: String,
+    pub change_key: String,
+    pub uid: String,
+    pub subject: String,
+    pub location: String,
+    pub body: String,
+    pub start: i64,
+    pub end: i64,
+    pub original: i64,
+    pub modified: i64,
+    pub all_day: bool,
+    pub cancelled: bool,
+    pub recurring: bool,
+    pub response: String,
+    pub show_as: String,
+    pub sensitivity: String,
+    pub reminder: Option<u32>,
+    pub organizer: Attendee,
+    pub attendees: Vec<Attendee>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -156,6 +202,18 @@ fn attr_id(n: Node, name: &str) -> String {
         .and_then(|c| c.attribute("Id"))
         .unwrap_or("")
         .to_string()
+}
+
+fn categories(item: Node) -> Vec<String> {
+    local_names(item, "Categories")
+        .filter_map(|c| c.text().map(String::from))
+        .collect()
+}
+fn local_names<'a>(n: Node<'a, 'a>, name: &'static str) -> impl Iterator<Item = Node<'a, 'a>> {
+    n.children()
+        .filter(move |c| c.tag_name().name() == name)
+        .flat_map(|c| c.children())
+        .filter(|c| c.tag_name().name() == "String")
 }
 
 fn sanitize(s: &str) -> String {
@@ -240,6 +298,12 @@ fn code<'a>(n: Node<'a, 'a>) -> String {
     text(n, "ResponseCode")
 }
 
+fn envelope(name: &str, attrs: &str, body: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Header><t:RequestServerVersion Version="Exchange2013_SP1"/></s:Header><s:Body><m:{name}{attrs}>{body}</m:{name}></s:Body></s:Envelope>"#
+    )
+}
+
 impl Ews {
     pub fn new(cfg: Config) -> Result<Self> {
         Ok(Self {
@@ -249,26 +313,17 @@ impl Ews {
         })
     }
 
-    fn call(&mut self, op: Op, attrs: &str, body: &str) -> Result<String> {
-        Ok(sanitize(&String::from_utf8_lossy(
-            &self.call_raw(op, attrs, body)?,
-        )))
-    }
-
-    fn call_raw(&mut self, op: Op, attrs: &str, body: &str) -> Result<Vec<u8>> {
+    fn blocked(&self) -> Result<()> {
         if self.cfg.lock_file.exists() {
             bail!(
                 "login is blocked ({}) because the password was rejected; update it, then delete that file",
                 self.cfg.lock_file.display()
             );
         }
-        let name = format!("{op:?}");
-        let soap = format!(
-            r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Header><t:RequestServerVersion Version="Exchange2013_SP1"/></s:Header><s:Body><m:{name}{attrs}>{body}</m:{name}></s:Body></s:Envelope>"#
-        );
-        let mut out = Vec::new();
-        let write = op.writes();
-        let stale = self.last.elapsed() > Duration::from_secs(20);
+        Ok(())
+    }
+
+    fn setup(&mut self) -> Result<()> {
         let e = &mut self.easy;
         e.reset();
         e.url(&self.cfg.url)?;
@@ -284,6 +339,99 @@ impl Ews {
             e.connect_to(l)?;
         }
         e.connect_timeout(Duration::from_secs(20))?;
+        Ok(())
+    }
+
+    pub fn subscribe(&mut self, folder: &str) -> Result<String> {
+        let events: String = [
+            "NewMailEvent",
+            "CreatedEvent",
+            "DeletedEvent",
+            "ModifiedEvent",
+            "MovedEvent",
+            "CopiedEvent",
+        ]
+        .iter()
+        .map(|e| format!("<t:EventType>{e}</t:EventType>"))
+        .collect();
+        let x = self.call(Op::Subscribe, "", &format!(r#"<m:StreamingSubscriptionRequest><t:FolderIds><t:FolderId Id="{}"/></t:FolderIds><t:EventTypes>{events}</t:EventTypes></m:StreamingSubscriptionRequest>"#, esc(folder)))?;
+        let doc = Document::parse(&x)?;
+        check(&doc)?;
+        Self::succeeded(&doc, Op::Subscribe)?;
+        doc.descendants()
+            .find(|n| n.tag_name().name() == "SubscriptionId")
+            .and_then(|n| n.text())
+            .map(String::from)
+            .context("no SubscriptionId")
+    }
+
+    /// Waits for events until the server ends the connection, `stop` returns true, or an error.
+    pub fn stream(&mut self, id: &str, stop: impl Fn() -> bool, mut event: impl FnMut()) -> Result<()> {
+        self.blocked()?;
+        let soap = envelope(
+            "GetStreamingEvents",
+            "",
+            &format!(
+                "<m:SubscriptionIds><t:SubscriptionId>{}</t:SubscriptionId></m:SubscriptionIds><m:ConnectionTimeout>29</m:ConnectionTimeout>",
+                esc(id)
+            ),
+        );
+        self.setup()?;
+        let e = &mut self.easy;
+        e.progress(true)?;
+        e.low_speed_limit(1)?;
+        e.low_speed_time(Duration::from_secs(180))?;
+        e.post(true)?;
+        e.post_fields_copy(soap.as_bytes())?;
+        let mut h = List::new();
+        h.append("Content-Type: text/xml; charset=utf-8")?;
+        h.append("Expect:")?;
+        e.http_headers(h)?;
+        let (mut tail, mut bad) = (Vec::new(), false);
+        {
+            let mut t = e.transfer();
+            t.progress_function(|_, _, _, _| !stop())?;
+            t.write_function(|d| {
+                tail.extend_from_slice(d);
+                bad |= find(&tail, b"ResponseClass=\"Error\"").is_some() || find(&tail, b"Fault>").is_some();
+                let hit = find(&tail, b"TimeStamp>").is_some();
+                if hit && !bad {
+                    event()
+                }
+                let keep = if hit { 0 } else { tail.len().min(40) };
+                tail.drain(..tail.len() - keep);
+                Ok(d.len())
+            })?;
+            match t.perform() {
+                Err(e) if e.is_aborted_by_callback() => return Ok(()),
+                r => r?,
+            }
+        }
+        match e.response_code()? {
+            200 if !bad => Ok(()),
+            401 => {
+                std::fs::write(&self.cfg.lock_file, "401\n")?;
+                bail!("Exchange rejected the login (401)")
+            }
+            c => bail!("GetStreamingEvents failed (HTTP {c})"),
+        }
+    }
+
+    fn call(&mut self, op: Op, attrs: &str, body: &str) -> Result<String> {
+        Ok(sanitize(&String::from_utf8_lossy(
+            &self.call_raw(op, attrs, body)?,
+        )))
+    }
+
+    fn call_raw(&mut self, op: Op, attrs: &str, body: &str) -> Result<Vec<u8>> {
+        self.blocked()?;
+        let name = format!("{op:?}");
+        let soap = envelope(&name, attrs, body);
+        let mut out = Vec::new();
+        let write = op.writes();
+        let stale = self.last.elapsed() > Duration::from_secs(20);
+        self.setup()?;
+        let e = &mut self.easy;
         e.low_speed_limit(1)?;
         e.low_speed_time(Duration::from_secs(60))?;
         e.accept_encoding("gzip")?;
@@ -412,7 +560,7 @@ impl Ews {
             format!("<m:SyncState>{}</m:SyncState>", esc(state))
         };
         let x = self.call(Op::SyncFolderItems, "", &format!(
-            r#"<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:DateTimeReceived"/><t:FieldURI FieldURI="item:Size"/><t:FieldURI FieldURI="message:IsRead"/><t:ExtendedFieldURI PropertyTag="0x1090" PropertyType="Integer"/><t:ExtendedFieldURI PropertyTag="0x1081" PropertyType="Integer"/></t:AdditionalProperties></m:ItemShape><m:SyncFolderId><t:FolderId Id="{}"/></m:SyncFolderId>{st}<m:MaxChangesReturned>512</m:MaxChangesReturned>"#, esc(folder)))?;
+            r#"<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:DateTimeReceived"/><t:FieldURI FieldURI="item:Size"/><t:FieldURI FieldURI="message:IsRead"/><t:FieldURI FieldURI="item:IsDraft"/><t:FieldURI FieldURI="item:Categories"/><t:ExtendedFieldURI PropertyTag="0x1090" PropertyType="Integer"/><t:ExtendedFieldURI PropertyTag="0x1081" PropertyType="Integer"/></t:AdditionalProperties></m:ItemShape><m:SyncFolderId><t:FolderId Id="{}"/></m:SyncFolderId>{st}<m:MaxChangesReturned>512</m:MaxChangesReturned>"#, esc(folder)))?;
         let doc = Document::parse(&x)?;
         check(&doc)?;
         let m = doc
@@ -447,6 +595,13 @@ impl Ews {
                             size: text(i, "Size").parse().unwrap_or(0),
                             flagged: ext("0x1090") == "2",
                             answered: matches!(ext("0x1081").as_str(), "102" | "103"),
+                            forwarded: ext("0x1081") == "104",
+                            draft: text(i, "IsDraft") == "true",
+                            keywords: categories(i)
+                                .into_iter()
+                                .filter(|c| crate::proto::is_keyword(c))
+                                .collect::<Vec<_>>()
+                                .join(" "),
                         });
                     }
                     "ReadFlagChange" => ch.push(Change::Read {
@@ -477,6 +632,213 @@ impl Ews {
             "",
             &format!("<m:ItemShape>{shape}</m:ItemShape><m:ItemIds>{l}</m:ItemIds>"),
         )
+    }
+
+    pub fn calendars(&mut self) -> Result<Vec<Calendar>> {
+        let x = self.call(Op::GetFolder, "", r#"<m:FolderShape><t:BaseShape>IdOnly</t:BaseShape></m:FolderShape><m:FolderIds><t:DistinguishedFolderId Id="msgfolderroot"/><t:DistinguishedFolderId Id="deleteditems"/></m:FolderIds>"#)?;
+        let ids = Self::all(&x, Op::GetFolder, 2)?;
+        // 0x670A changes with the contents, 0x670B counts deletions.
+        let x = self.call(Op::FindFolder, r#" Traversal="Deep""#,
+            r#"<m:FolderShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="folder:DisplayName"/><t:FieldURI FieldURI="folder:TotalCount"/><t:FieldURI FieldURI="folder:ParentFolderId"/><t:ExtendedFieldURI PropertyTag="0x670A" PropertyType="SystemTime"/><t:ExtendedFieldURI PropertyTag="0x670B" PropertyType="Integer"/></t:AdditionalProperties></m:FolderShape><m:ParentFolderIds><t:DistinguishedFolderId Id="msgfolderroot"/></m:ParentFolderIds>"#)?;
+        let doc = Document::parse(&x)?;
+        check(&doc)?;
+        Self::succeeded(&doc, Op::FindFolder)?;
+        let all: Vec<_> = doc
+            .descendants()
+            .filter(|n| local(*n, "ParentFolderId").is_some())
+            .map(|n| (attr_id(n, "FolderId"), attr_id(n, "ParentFolderId"), n))
+            .collect();
+        let deleted = |p: &str| {
+            let mut parent = p;
+            for _ in 0..all.len() {
+                if parent == ids[1] {
+                    return true;
+                }
+                match all.iter().find(|f| f.0 == parent) {
+                    Some(f) => parent = &f.1,
+                    None => return false,
+                }
+            }
+            false
+        };
+        Ok(all
+            .iter()
+            .filter(|(_, p, n)| n.tag_name().name() == "CalendarFolder" && !deleted(p))
+            .map(|(id, _, n)| {
+                let ext: Vec<_> = n
+                    .children()
+                    .filter(|c| c.tag_name().name() == "ExtendedProperty")
+                    .map(|c| text(c, "Value"))
+                    .collect();
+                // Without the change time there is no safe way to tell that nothing changed.
+                let fallback = if ext.iter().any(|v| v.contains('T')) {
+                    String::new()
+                } else {
+                    format!("{:?}", std::time::SystemTime::now())
+                };
+                Calendar {
+                    id: id.clone(),
+                    name: text(*n, "DisplayName"),
+                    version: format!("{} {} {fallback}", text(*n, "TotalCount"), ext.join(" ")),
+                }
+            })
+            .collect())
+    }
+
+    fn succeeded(doc: &Document, op: Op) -> Result<()> {
+        let tag = format!("{op:?}ResponseMessage");
+        let m = doc
+            .descendants()
+            .find(|n| n.tag_name().name() == tag)
+            .ok_or_else(|| anyhow!("empty {op:?} response"))?;
+        if code(m) != "NoError" {
+            bail!("{op:?}: {}", code(m))
+        }
+        Ok(())
+    }
+
+    /// Id and change key of every event and occurrence in the range, or an error: never part of them.
+    pub fn calendar_view(&mut self, folder: &str, from: i64, to: i64) -> Result<Vec<(String, String)>> {
+        let (mut v, mut seen) = (Vec::new(), std::collections::HashSet::new());
+        let mut stack = vec![(from, to)];
+        while let Some((a, b)) = stack.pop() {
+            if b - a > VIEW_DAYS * 86400 {
+                stack.push((a + VIEW_DAYS * 86400, b));
+                stack.push((a, a + VIEW_DAYS * 86400));
+                continue;
+            }
+            let x = self.call(Op::FindItem, r#" Traversal="Shallow""#, &format!(
+                r#"<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape><m:CalendarView MaxEntriesReturned="1000" StartDate="{}" EndDate="{}"/><m:ParentFolderIds><t:FolderId Id="{}"/></m:ParentFolderIds>"#,
+                crate::ics::iso(a), crate::ics::iso(b), esc(folder)))?;
+            let doc = Document::parse(&x)?;
+            check(&doc)?;
+            Self::succeeded(&doc, Op::FindItem)?;
+            let last = doc
+                .descendants()
+                .find_map(|n| n.attribute("IncludesLastItemInRange"));
+            if last != Some("true") {
+                if b - a < 60 {
+                    bail!("too many events at one time")
+                }
+                let m = a + (b - a) / 2;
+                stack.push((m, b));
+                stack.push((a, m));
+                continue;
+            }
+            for i in doc
+                .descendants()
+                .filter(|n| n.tag_name().name() == "CalendarItem")
+            {
+                let Some(n) = local(i, "ItemId") else { continue };
+                let id = n.attribute("Id").unwrap_or("").to_string();
+                if seen.insert(id.clone()) {
+                    v.push((id, n.attribute("ChangeKey").unwrap_or("").to_string()));
+                }
+            }
+        }
+        Ok(v)
+    }
+
+    pub fn appointments(&mut self, ids: &[String]) -> Result<Vec<Appointment>> {
+        let fields: String = [
+            "item:Subject",
+            "item:Sensitivity",
+            "item:LastModifiedTime",
+            "item:ReminderIsSet",
+            "item:ReminderMinutesBeforeStart",
+            "item:Body",
+            "calendar:UID",
+            "calendar:Start",
+            "calendar:End",
+            "calendar:OriginalStart",
+            "calendar:RecurrenceId",
+            "calendar:IsAllDayEvent",
+            "calendar:LegacyFreeBusyStatus",
+            "calendar:Location",
+            "calendar:IsCancelled",
+            "calendar:CalendarItemType",
+            "calendar:MyResponseType",
+            "calendar:Organizer",
+            "calendar:RequiredAttendees",
+            "calendar:OptionalAttendees",
+        ]
+        .iter()
+        .map(|f| format!(r#"<t:FieldURI FieldURI="{f}"/>"#))
+        .collect();
+        let x = self.items(ids, &format!("<t:BaseShape>IdOnly</t:BaseShape><t:BodyType>Text</t:BodyType><t:AdditionalProperties>{fields}</t:AdditionalProperties>"))?;
+        let doc = Document::parse(&x)?;
+        check(&doc)?;
+        let mut v = Vec::new();
+        let responses: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "GetItemResponseMessage")
+            .collect();
+        if responses.len() != ids.len() {
+            bail!(
+                "GetItem: expected {} responses, got {}",
+                ids.len(),
+                responses.len()
+            )
+        }
+        for m in responses {
+            match code(m).as_str() {
+                "NoError" => {}
+                "ErrorItemNotFound"
+                | "ErrorInvalidIdMalformed"
+                | "ErrorInvalidId"
+                | "ErrorCalendarOccurrenceIsDeletedFromRecurrence"
+                | "ErrorCalendarOccurrenceIndexIsOutOfRecurrenceRange" => continue,
+                c => bail!("GetItem: {c}"),
+            }
+            let Some(i) = local(m, "Items").and_then(|n| local(n, "CalendarItem")) else {
+                continue;
+            };
+            let time = |k: &str| crate::ics::parse_utc(&text(i, k));
+            let person = |n: Node| Attendee {
+                name: local(n, "Mailbox").map(|b| text(b, "Name")).unwrap_or_default(),
+                email: local(n, "Mailbox")
+                    .map(|b| text(b, "EmailAddress"))
+                    .unwrap_or_default(),
+                response: text(n, "ResponseType"),
+                required: n
+                    .parent()
+                    .is_some_and(|p| p.tag_name().name() == "RequiredAttendees"),
+            };
+            let start = time("Start").context("event without a start")?;
+            v.push(Appointment {
+                id: attr_id(i, "ItemId"),
+                change_key: local(i, "ItemId")
+                    .and_then(|n| n.attribute("ChangeKey"))
+                    .unwrap_or("")
+                    .to_string(),
+                uid: text(i, "UID"),
+                subject: text(i, "Subject"),
+                location: text(i, "Location"),
+                body: text(i, "Body"),
+                start,
+                end: time("End").context("event without an end")?,
+                original: time("OriginalStart").or(time("RecurrenceId")).unwrap_or(start),
+                modified: time("LastModifiedTime").unwrap_or(0),
+                all_day: text(i, "IsAllDayEvent") == "true",
+                cancelled: text(i, "IsCancelled") == "true",
+                // An attendee of a single occurrence gets a lone item that shares the UID of the series.
+                recurring: time("RecurrenceId").is_some()
+                    || matches!(text(i, "CalendarItemType").as_str(), "Occurrence" | "Exception"),
+                response: text(i, "MyResponseType"),
+                show_as: text(i, "LegacyFreeBusyStatus"),
+                sensitivity: text(i, "Sensitivity"),
+                reminder: (text(i, "ReminderIsSet") == "true")
+                    .then(|| text(i, "ReminderMinutesBeforeStart").parse().ok())
+                    .flatten(),
+                organizer: local(i, "Organizer").map(person).unwrap_or_default(),
+                attendees: i
+                    .descendants()
+                    .filter(|n| n.tag_name().name() == "Attendee")
+                    .map(person)
+                    .collect(),
+            });
+        }
+        Ok(v)
     }
 
     pub fn meta(&mut self, ids: &[String]) -> Result<Vec<Meta>> {
@@ -611,6 +973,69 @@ impl Ews {
             Self::all(&x, Op::UpdateItem, ch.len())?;
         }
         Ok(())
+    }
+
+    pub fn edit_keywords(
+        &mut self,
+        _g: &Grant,
+        ids: &[String],
+        edit: impl Fn(Vec<String>) -> Vec<String>,
+    ) -> Result<()> {
+        for ch in ids.chunks(50) {
+            let x = self.items(ch, r#"<t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:Categories"/></t:AdditionalProperties>"#)?;
+            let doc = Document::parse(&x)?;
+            check(&doc)?;
+            let mut changes = String::new();
+            let mut n = 0;
+            for m in doc
+                .descendants()
+                .filter(|n| n.tag_name().name() == "GetItemResponseMessage")
+            {
+                if code(m) != "NoError" {
+                    bail!("GetItem: {}", code(m))
+                }
+                let i = local(m, "Items")
+                    .and_then(|n| n.children().find(|c| c.is_element()))
+                    .context("GetItem: no item")?;
+                let old = categories(i);
+                let new = edit(old.clone());
+                if new == old {
+                    continue;
+                }
+                let field = r#"<t:FieldURI FieldURI="item:Categories"/>"#;
+                let update = if new.is_empty() {
+                    format!("<t:DeleteItemField>{field}</t:DeleteItemField>")
+                } else {
+                    let l: String = new
+                        .iter()
+                        .map(|c| format!("<t:String>{}</t:String>", esc(c)))
+                        .collect();
+                    format!(
+                        "<t:SetItemField>{field}<t:Message><t:Categories>{l}</t:Categories></t:Message></t:SetItemField>"
+                    )
+                };
+                changes += &format!(
+                    r#"<t:ItemChange><t:ItemId Id="{}"/><t:Updates>{update}</t:Updates></t:ItemChange>"#,
+                    esc(&attr_id(i, "ItemId"))
+                );
+                n += 1;
+            }
+            if n > 0 {
+                let x = self.call(Op::UpdateItem, r#" MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite" SuppressReadReceipts="true""#, &format!("<m:ItemChanges>{changes}</m:ItemChanges>"))?;
+                Self::all(&x, Op::UpdateItem, n)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn rename_folder(&mut self, _old: &Grant, _new: &Grant, id: &str, name: &str) -> Result<()> {
+        let x = self.call(Op::UpdateFolder, "", &format!(r#"<m:FolderChanges><t:FolderChange><t:FolderId Id="{}"/><t:Updates><t:SetFolderField><t:FieldURI FieldURI="folder:DisplayName"/><t:Folder><t:DisplayName>{}</t:DisplayName></t:Folder></t:SetFolderField></t:Updates></t:FolderChange></m:FolderChanges>"#, esc(id), esc(name)))?;
+        Self::all(&x, Op::UpdateFolder, 1).map(|_| ())
+    }
+
+    pub fn move_folder(&mut self, _old: &Grant, _new: &Grant, id: &str, to: &str) -> Result<()> {
+        let x = self.call(Op::MoveFolder, "", &format!(r#"<m:ToFolderId><t:FolderId Id="{}"/></m:ToFolderId><m:FolderIds><t:FolderId Id="{}"/></m:FolderIds>"#, esc(to), esc(id)))?;
+        Self::all(&x, Op::MoveFolder, 1).map(|_| ())
     }
 
     pub fn transfer(

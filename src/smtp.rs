@@ -1,3 +1,4 @@
+use crate::log;
 use crate::{
     App,
     ews::{SendError, SendGrant},
@@ -28,7 +29,7 @@ pub fn serve(app: Arc<App>, l: TcpListener) {
         let app = app.clone();
         std::thread::spawn(move || {
             if let Err(e) = session(&app, s) {
-                eprintln!("smtp session: {e:#}")
+                log::warn("smtp", format_args!("session: {e:#}"))
             }
         });
     }
@@ -200,19 +201,22 @@ fn submit(app: &App, raw: &[u8], rcpt: &[String]) -> String {
     match deliver(app, &o, rcpt) {
         Ok(true) => "250 sent".into(),
         Ok(false) => {
-            eprintln!("smtp: identical message was already sent, not sending again");
+            log::info(
+                "smtp",
+                format_args!("identical message was already sent, not sending again"),
+            );
             "250 already sent".into()
         }
         Err(SendError::NotSent(e)) => {
-            eprintln!("smtp: not sent: {e:#}");
+            log::warn("smtp", format_args!("not sent: {e:#}"));
             "451 server unreachable, not sent, try again later".into()
         }
         Err(SendError::Rejected(e)) => {
-            eprintln!("smtp: rejected: {e:#}");
+            log::warn("smtp", format_args!("rejected: {e:#}"));
             format!("554 {}", clean(format!("not sent: {e:#}")))
         }
         Err(SendError::Unknown(e)) => {
-            eprintln!("smtp: outcome unknown: {e:#}");
+            log::warn("smtp", format_args!("outcome unknown: {e:#}"));
             "554 outcome unknown, check the sent folder before sending again".into()
         }
     }
@@ -247,7 +251,10 @@ fn deliver(app: &App, o: &mime::Outgoing, rcpt: &[String]) -> Result<bool, SendE
     match ews.send(&g, &o.mime) {
         Ok(()) => {}
         Err(Unknown(e)) => {
-            eprintln!("smtp: response lost, looking in the sent folder: {e:#}");
+            log::warn(
+                "smtp",
+                format_args!("response lost, looking in the sent folder: {e:#}"),
+            );
             let mut seen = false;
             for wait in [0, 2, 4, 8] {
                 std::thread::sleep(Duration::from_secs(wait));
@@ -269,7 +276,7 @@ fn deliver(app: &App, o: &mime::Outgoing, rcpt: &[String]) -> Result<bool, SendE
         }
     }
     if let Err(e) = st.set_outbox(&key, "sent") {
-        eprintln!("smtp: sent, but recording it failed: {e:#}")
+        log::warn("smtp", format_args!("sent, but recording it failed: {e:#}"))
     }
     Ok(true)
 }

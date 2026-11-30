@@ -1,0 +1,24 @@
+name: Fuzz
+on:
+  schedule: [{cron: "17 3 * * 0"}]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [imap, mime, outgoing, calendar]
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RUSTC_BOOTSTRAP: "1"
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo install cargo-fuzz --version 0.13.1 --locked
+      - run: cargo fuzz run "$TARGET" -- -max_total_time=600 -max_len=4096

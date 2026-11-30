@@ -1,0 +1,42 @@
+[package]
+name = "ewsbridge-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+ewsbridge = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[workspace]
+
+[[bin]]
+name = "imap"
+path = "fuzz_targets/imap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mime"
+path = "fuzz_targets/mime.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "outgoing"
+path = "fuzz_targets/outgoing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "calendar"
+path = "fuzz_targets/calendar.rs"
+test = false
+doc = false
+bench = false

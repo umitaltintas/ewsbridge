@@ -17,11 +17,12 @@ smtp = "127.0.0.1:2025"
 | `user` | `EWSBRIDGE_USER` | required | Login, usually `DOMAIN\user`. |
 | `listen` | `EWSBRIDGE_LISTEN` | `127.0.0.1:2143` | Must be a loopback address. |
 | `smtp` | `EWSBRIDGE_SMTP` | off | Loopback address for the SMTP server. Enables sending. |
+| `caldav` | `EWSBRIDGE_CALDAV` | off | Loopback address for the read-only [calendar](calendar.md). |
 | `write` | `EWSBRIDGE_WRITE` | none | Writable folders; `*` allows all. The variable is comma-separated. |
 | `data` | `EWSBRIDGE_DATA` | `~/.local/share/ewsbridge` | Database and cache. One process per directory. |
 | `cache_mb` | `EWSBRIDGE_CACHE_MB` | `200` | Body cache limit, least recently used first out. |
 
-An empty variable turns `smtp` or `write` off even if the file sets it.
+An empty variable turns `smtp`, `caldav` or `write` off even if the file sets it.
 
 ## Allowing writes
 
@@ -63,6 +64,7 @@ folder names, and makes at most one login attempt.
   delete `login-blocked` in the data directory, and restart.
 - **password changed**: run `ewsbridge set-password` and restart; it is read at startup.
 - **`is not supported`**: the client needs a missing feature. Please open an issue with that
-  log line. Logs contain command names, FETCH attributes and errors, no message content.
+  log line. Log lines have the form `level=warn area=imap msg="..."`, and contain command
+  names, FETCH attributes and errors. Words with an `@` are redacted.
 - **no NTLM in this libcurl**: build from a checkout (see the README). Only x86-64 and
   aarch64 glibc targets are configured.

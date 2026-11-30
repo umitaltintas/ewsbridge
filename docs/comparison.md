@@ -15,7 +15,7 @@ and [FAQ](https://davmail.sourceforge.net/faq.html), except those marked †, wh
 |---|---|---|
 | IMAP, SMTP | Yes | Yes (SMTP off by default) |
 | POP3 | Yes | No |
-| Calendar (CalDAV) with free/busy | Yes | No |
+| Calendar (CalDAV) | Read and write, free/busy | [Read-only](calendar.md) |
 | Contacts (CardDAV) | Yes | No |
 | Global address book (LDAP) | Yes | No |
 | On-premises Exchange (EWS) | Yes | Yes |
@@ -47,7 +47,7 @@ and [FAQ](https://davmail.sourceforge.net/faq.html), except those marked †, wh
 | Folder state across restarts | — | SQLite, incremental sync |
 | Message body cache | In memory † | On disk, unencrypted, size-bounded |
 | Server-side body search | Yes | Yes |
-| Folder rename and delete | Yes | No |
+| Folder rename and delete | Yes | Allowlisted, without subfolders; delete moves to trash |
 | Read-only by default, per-folder write allowlist | No such setting documented | Yes |
 | `\Deleted` messages | Deleted immediately by default (`imapAutoExpunge`) | Deleted on `EXPUNGE`, recoverable |
 | Outcome check after a lost response | — | Move, copy, flags, expunge, append, send |

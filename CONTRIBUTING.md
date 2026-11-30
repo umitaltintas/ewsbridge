@@ -41,3 +41,12 @@ python3 tests/live/run.py target/release/ewsbridge
 
 Update `CHANGELOG.md` and the version, merge, then push a `vX.Y.Z` tag. The release
 workflow builds, attests provenance and publishes the archive.
+
+## Fuzzing
+
+```sh
+cargo install cargo-fuzz
+RUSTC_BOOTSTRAP=1 cargo fuzz run -s none mime -- -max_total_time=60
+```
+
+Targets: `imap`, `mime`, `outgoing`, `calendar`.

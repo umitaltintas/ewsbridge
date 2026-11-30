@@ -24,23 +24,24 @@ convenient.
 
 - [ ] Compatibility tested with Thunderbird, Geary, K-9/Thunderbird for Android via a tunnel, and mutt
 - [x] A configuration file, and a `doctor` command that explains setup problems
-- [ ] Structured, privacy-safe logs
+- [x] Structured, privacy-safe logs
 - [x] Recover automatically when Exchange invalidates the sync state
 - [x] Verify `COPY` after a lost response
-- [ ] Prebuilt packages with checksums and provenance
+- [x] Prebuilt archives with checksums and provenance, from the first release on
 
 ## 0.3: broader mail support
 
-- `BODYSTRUCTURE` without downloading attachments
-- Push notifications (`GetStreamingEvents`) instead of polling in `IDLE`
-- Keywords mapped to Exchange categories, `\Draft` and `$Forwarded`
-- Folder rename, and delete to trash
+- Stored `BODYSTRUCTURE` (done)
+- Push notifications (`GetStreamingEvents`) instead of polling in `IDLE` (done)
+- Keywords mapped to Exchange categories, `\Draft` and `$Forwarded` (done)
+- Folder rename, and delete to trash (done)
+- Read-only calendars over CalDAV (done)
 - Kerberos and shared mailboxes
 
 ## 1.0: dependable
 
 - Several independent users and Exchange versions (2016, 2019, SE) reporting success
-- Fuzzing of the IMAP, SMTP and MIME parsers
+- Fuzzing of the IMAP, MIME and calendar parsers (done, weekly)
 - Encrypted or disabled on-disk cache as an option
 - Stable configuration and database migrations
 - OpenSSF Best Practices passing badge
@@ -48,7 +49,7 @@ convenient.
 ## Not planned
 
 - **Exchange Online.** Microsoft is retiring EWS there; Graph would be a different program.
-- **Calendars, contacts and address book.** DavMail and Evolution already do this well.
+- **Changing calendars, and contacts.** DavMail and Evolution already do this well.
 - **Permanent deletion, or sending by default.**
 - **Listening on the network.** Use an SSH tunnel.
 - **A graphical interface.**

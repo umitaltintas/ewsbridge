@@ -7,12 +7,15 @@ pub struct Config {
     pub user: String,
     pub listen: String,
     pub smtp: Option<String>,
+    pub caldav: Option<String>,
     pub write: Vec<String>,
     pub data: PathBuf,
     pub cache_mb: u32,
 }
 
-const KEYS: [&str; 7] = ["url", "user", "listen", "smtp", "write", "data", "cache_mb"];
+const KEYS: [&str; 8] = [
+    "url", "user", "listen", "smtp", "caldav", "write", "data", "cache_mb",
+];
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
@@ -118,6 +121,7 @@ fn build(t: &toml::Table, env: Env) -> Result<Config> {
         user: text("user")?.context("user (EWSBRIDGE_USER) is not set")?,
         listen: text("listen")?.unwrap_or_else(|| "127.0.0.1:2143".into()),
         smtp: text("smtp")?,
+        caldav: text("caldav")?,
         write,
         data,
         cache_mb,
@@ -143,7 +147,7 @@ mod tests {
     fn defaults_are_safe() {
         let c = cfg(MIN, &[]).unwrap();
         assert_eq!(c.user, "D\\u");
-        assert!(c.write.is_empty() && c.smtp.is_none());
+        assert!(c.write.is_empty() && c.smtp.is_none() && c.caldav.is_none());
         assert_eq!(
             (c.listen.as_str(), c.cache_mb, c.data),
             ("127.0.0.1:2143", 200, "/h/.local/share/ewsbridge".into())
@@ -165,7 +169,7 @@ mod tests {
             ("EWSBRIDGE_CACHE_MB", "9"),
         ];
         let c = cfg(&f, &e).unwrap();
-        assert!(c.write.is_empty() && c.smtp.is_none() && c.cache_mb == 9);
+        assert!(c.write.is_empty() && c.smtp.is_none() && c.caldav.is_none() && c.cache_mb == 9);
         assert_eq!(
             cfg(MIN, &[("EWSBRIDGE_WRITE", "a, b,")]).unwrap().write,
             ["a", "b"]

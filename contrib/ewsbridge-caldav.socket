@@ -1,0 +1,10 @@
+[Unit]
+Description=Loopback port 80 for ewsbridge CalDAV discovery
+
+[Socket]
+ListenStream=127.0.0.2:80
+Accept=yes
+MaxConnections=16
+
+[Install]
+WantedBy=sockets.target
