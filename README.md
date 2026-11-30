@@ -34,7 +34,7 @@ does not offer IMAP and SMTP.
 - No Exchange Online. It supports NTLM only, and
   [Microsoft is retiring EWS there](https://learn.microsoft.com/en-us/exchange/clients-and-mobile-in-exchange-online/deprecation-of-ews-exchange-online).
   EWS in Exchange Server is not affected.
-- No folder rename or delete, custom keywords, shared mailboxes or POP3.
+- No shared mailboxes or POP3.
 - `BODYSTRUCTURE` is computed from the full message, so clients that request it for whole
   folders download those messages.
 

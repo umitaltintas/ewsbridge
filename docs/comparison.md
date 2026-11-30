@@ -47,7 +47,7 @@ and [FAQ](https://davmail.sourceforge.net/faq.html), except those marked †, wh
 | Folder state across restarts | — | SQLite, incremental sync |
 | Message body cache | In memory † | On disk, unencrypted, size-bounded |
 | Server-side body search | Yes | Yes |
-| Folder rename and delete | Yes | No |
+| Folder rename and delete | Yes | Allowlisted, without subfolders; delete moves to trash |
 | Read-only by default, per-folder write allowlist | No such setting documented | Yes |
 | `\Deleted` messages | Deleted immediately by default (`imapAutoExpunge`) | Deleted on `EXPUNGE`, recoverable |
 | Outcome check after a lost response | — | Move, copy, flags, expunge, append, send |
