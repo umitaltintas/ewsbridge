@@ -2,7 +2,11 @@ use crate::ews::{Change, Ews, Folder, Meta};
 use crate::proto;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::{collections::HashMap, path::Path, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Mutex,
+};
 
 static SYNC: Mutex<()> = Mutex::new(());
 
@@ -45,6 +49,26 @@ fn order(up: &mut [Change], last: &[String]) {
     });
 }
 
+pub fn paths(fs: &[Folder]) -> Vec<String> {
+    let by: HashMap<_, _> = fs.iter().map(|f| (f.id.as_str(), f)).collect();
+    fs.iter()
+        .map(|f| {
+            let mut parts = vec![];
+            let mut cur = Some(f);
+            while let Some(c) = cur.filter(|_| parts.len() < 300) {
+                parts.push(if c.role == Some("INBOX") {
+                    "INBOX".into()
+                } else {
+                    c.name.replace('/', "_")
+                });
+                cur = by.get(c.parent.as_str()).copied();
+            }
+            parts.reverse();
+            parts.join("/")
+        })
+        .collect()
+}
+
 impl Store {
     pub fn open(p: &Path) -> Result<Self> {
         static OPEN: Mutex<()> = Mutex::new(());
@@ -56,12 +80,36 @@ impl Store {
                 state TEXT NOT NULL DEFAULT '', uidnext INTEGER NOT NULL DEFAULT 1, validity INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS msg(folder INTEGER, uid INTEGER, item TEXT, received TEXT, size INTEGER,
                 read INTEGER, flagged INTEGER, answered INTEGER, envelope TEXT, headers TEXT, PRIMARY KEY(folder, uid)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS intent(key TEXT PRIMARY KEY, uidnext INTEGER NOT NULL, time INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS outbox(key TEXT PRIMARY KEY, state TEXT NOT NULL, time INTEGER NOT NULL);
             CREATE UNIQUE INDEX IF NOT EXISTS msg_item ON msg(folder, item);")?;
         if db.prepare("SELECT deleted FROM msg LIMIT 0").is_err() {
             db.execute_batch("ALTER TABLE msg ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")?
         }
         Ok(Self { db })
+    }
+
+    pub fn intent(&self, key: &str) -> Result<Option<u32>> {
+        let old = i64::from(unix_secs()) - 3600;
+        self.db.execute("DELETE FROM intent WHERE time < ?", [old])?;
+        Ok(self
+            .db
+            .query_row("SELECT uidnext FROM intent WHERE key=?", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_intent(&self, key: &str, uidnext: u32) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO intent(key,uidnext,time) VALUES(?,?,?)",
+            params![key, uidnext, unix_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_intent(&self, key: &str) {
+        if let Err(e) = self.db.execute("DELETE FROM intent WHERE key=?", [key]) {
+            eprintln!("intent: {e}")
+        }
     }
 
     pub fn sent_folder(&self) -> Result<Option<(i64, String)>> {
@@ -98,28 +146,16 @@ impl Store {
     }
 
     pub fn set_folders(&mut self, fs: &[Folder]) -> Result<()> {
-        let by: HashMap<_, _> = fs.iter().map(|f| (f.id.as_str(), f)).collect();
         let now = unix_secs();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("UPDATE folder SET path=NULL", [])?;
-        for f in fs {
-            let mut parts = vec![];
-            let mut cur = Some(f);
-            while let Some(c) = cur {
-                parts.push(if c.role == Some("INBOX") {
-                    "INBOX".into()
-                } else {
-                    c.name.replace('/', "_")
-                });
-                cur = by.get(c.parent.as_str()).copied();
-            }
-            parts.reverse();
+        for (f, path) in fs.iter().zip(paths(fs)) {
             tx.execute(
                 "INSERT INTO folder(id,path,role,validity) VALUES(?1,?2,?3,?4)
                 ON CONFLICT(id) DO UPDATE SET path=?2, role=?3",
-                params![f.id, parts.join("/"), f.role, now],
+                params![f.id, path, f.role, now],
             )?;
         }
         tx.commit()?;
@@ -177,8 +213,17 @@ impl Store {
             .db
             .query_row("SELECT state FROM folder WHERE n=?", [n], |r| r.get(0))?;
         let mut all = Vec::new();
+        let mut full = state.is_empty();
         loop {
-            let (s, mut c, last) = ews.sync(id, &state)?;
+            let (s, mut c, last) = match ews.sync(id, &state) {
+                Err(e) if !full && format!("{e:#}").contains("ErrorInvalidSyncStateData") => {
+                    eprintln!("sync state is no longer valid, listing the folder again");
+                    (state, full) = (String::new(), true);
+                    all.clear();
+                    continue;
+                }
+                r => r?,
+            };
             let stuck = s == state && !last;
             state = s;
             all.append(&mut c);
@@ -189,6 +234,23 @@ impl Store {
                 bail!("SyncFolderItems makes no progress")
             }
             tick(all.len())?;
+        }
+        if full {
+            let mut live: HashSet<&str> = HashSet::new();
+            for c in &all {
+                match c {
+                    Change::Upsert { id, .. } => live.insert(id),
+                    Change::Delete { id } => live.remove(id.as_str()),
+                    Change::Read { .. } => false,
+                };
+            }
+            let gone: Vec<String> = self
+                .rows(n)?
+                .into_iter()
+                .map(|r| r.item)
+                .filter(|i| !live.contains(i.as_str()))
+                .collect();
+            all.extend(gone.into_iter().map(|id| Change::Delete { id }));
         }
         self.apply(n, &state, all, last_ids)
     }

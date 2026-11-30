@@ -82,15 +82,17 @@ binary without NTLM.
 ```sh
 ewsbridge set-password   # Exchange password, prompted, stored in the keyring
 ewsbridge init           # creates the local IMAP password
+install -Dm600 contrib/config.toml ~/.config/ewsbridge/config.toml
+$EDITOR ~/.config/ewsbridge/config.toml
+ewsbridge doctor         # explains problems, at most one login attempt
 install -Dm644 contrib/ewsbridge.service ~/.config/systemd/user/ewsbridge.service
-$EDITOR ~/.config/systemd/user/ewsbridge.service
 systemctl --user daemon-reload
 systemctl --user enable --now ewsbridge
 ```
 
 In the mail client: IMAP server `127.0.0.1`, port `2143`, no encryption (loopback only),
 any user name, and the password from `ewsbridge show-token`. To send as well, set
-`EWSBRIDGE_SMTP=127.0.0.1:2025` and use that as the SMTP server with the same password.
+`smtp = "127.0.0.1:2025"` and use that as the SMTP server with the same password.
 Turn off open and link tracking in the client.
 
 See [docs/configuration.md](docs/configuration.md) for settings, allowing writes, and

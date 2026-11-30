@@ -322,6 +322,11 @@ pub fn tokens(s: &str) -> Vec<String> {
     v
 }
 
+pub fn envelope_id(envelope: &str) -> Option<String> {
+    let last = envelope.strip_suffix(')')?.rsplit_once(' ')?.1;
+    (last != "NIL").then(|| last.to_string())
+}
+
 pub fn fingerprint(id: &str, rcpt: &[String], mime: &[u8]) -> String {
     let mut r: Vec<String> = rcpt.iter().map(|x| x.to_ascii_lowercase()).collect();
     r.sort();

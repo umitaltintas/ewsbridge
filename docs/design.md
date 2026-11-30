@@ -15,6 +15,7 @@ mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
 | `src/mime.rs` | MIME structure, parts, outgoing recipients |
 | `src/search.rs` | SEARCH parser |
 | `src/proto.rs` | IMAP text formats |
+| `src/config.rs`, `src/doctor.rs` | Settings and setup checks |
 | `src/cache.rs` | Size-bounded body cache |
 
 ## Rules the code must keep
@@ -35,8 +36,9 @@ mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
 
 ## Known limits
 
-- A `COPY` whose response is lost cannot be verified; a client retry may duplicate it.
-  So may an `APPEND` if the network stays down or the message has no Message-ID.
+- After a lost response, `COPY` and `APPEND` are verified by Message-ID, and an interrupted
+  attempt is recognized when the client retries within an hour. Messages without a
+  Message-ID, partly completed copies, and `APPEND` with changed content are not covered.
 - A send whose response is lost, and which left no sent copy, is reported as unknown. Sending
   it again may duplicate it. The outbox remembers messages for a day.
 - `BODY` and `TEXT` searches match what the Exchange server's own search matches.

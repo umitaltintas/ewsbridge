@@ -23,7 +23,7 @@ jobs:
         run: |
           name="ewsbridge-$TAG-x86_64-linux-gnu"
           mkdir -p "dist/$name"
-          cp target/release/ewsbridge README.md CHANGELOG.md LICENSE-* contrib/ewsbridge.service "dist/$name/"
+          cp target/release/ewsbridge README.md CHANGELOG.md LICENSE-* contrib/* "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -r "dist/${name:?}"
           cd dist && sha256sum ./*.tar.gz > SHA256SUMS
