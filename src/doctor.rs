@@ -42,7 +42,11 @@ pub fn run() -> Result<bool> {
             "Build from a checkout, see the README.",
         );
     }
-    for (what, addr) in [("IMAP", Some(&c.listen)), ("SMTP", c.smtp.as_ref())] {
+    for (what, addr) in [
+        ("IMAP", Some(&c.listen)),
+        ("SMTP", c.smtp.as_ref()),
+        ("CalDAV", c.caldav.as_ref()),
+    ] {
         let Some(a) = addr else {
             r.note(&format!("{what} is off"));
             continue;

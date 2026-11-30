@@ -30,7 +30,7 @@ does not offer IMAP and SMTP.
 
 ## What it does not do
 
-- No calendars, contacts or address book.
+- [Calendars](docs/calendar.md) are read-only. No contacts or address book.
 - No Exchange Online. It supports NTLM only, and
   [Microsoft is retiring EWS there](https://learn.microsoft.com/en-us/exchange/clients-and-mobile-in-exchange-online/deprecation-of-ews-exchange-online).
   EWS in Exchange Server is not affected.
@@ -43,7 +43,8 @@ does not offer IMAP and SMTP.
 | | [DavMail](https://davmail.sourceforge.net/) | ewsbridge |
 |---|---|---|
 | IMAP and SMTP | Yes | Yes |
-| Calendar, contacts, address book, POP3 | Yes | No |
+| Calendar | Yes | Read-only |
+| Contacts, address book, POP3 | Yes | No |
 | Exchange Online, OAuth, Kerberos | Yes | No |
 | Windows and macOS | Yes | No |
 | Maturity | Many years, many users | New, one tester |

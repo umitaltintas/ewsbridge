@@ -17,11 +17,12 @@ smtp = "127.0.0.1:2025"
 | `user` | `EWSBRIDGE_USER` | required | Login, usually `DOMAIN\user`. |
 | `listen` | `EWSBRIDGE_LISTEN` | `127.0.0.1:2143` | Must be a loopback address. |
 | `smtp` | `EWSBRIDGE_SMTP` | off | Loopback address for the SMTP server. Enables sending. |
+| `caldav` | `EWSBRIDGE_CALDAV` | off | Loopback address for the read-only [calendar](calendar.md). |
 | `write` | `EWSBRIDGE_WRITE` | none | Writable folders; `*` allows all. The variable is comma-separated. |
 | `data` | `EWSBRIDGE_DATA` | `~/.local/share/ewsbridge` | Database and cache. One process per directory. |
 | `cache_mb` | `EWSBRIDGE_CACHE_MB` | `200` | Body cache limit, least recently used first out. |
 
-An empty variable turns `smtp` or `write` off even if the file sets it.
+An empty variable turns `smtp`, `caldav` or `write` off even if the file sets it.
 
 ## Allowing writes
 

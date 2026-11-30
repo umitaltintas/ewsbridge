@@ -35,6 +35,7 @@ convenient.
 - Push notifications (`GetStreamingEvents`) instead of polling in `IDLE`
 - Keywords mapped to Exchange categories, `\Draft` and `$Forwarded`
 - Folder rename, and delete to trash
+- Read-only calendars over CalDAV (done)
 - Kerberos and shared mailboxes
 
 ## 1.0: dependable
@@ -48,7 +49,7 @@ convenient.
 ## Not planned
 
 - **Exchange Online.** Microsoft is retiring EWS there; Graph would be a different program.
-- **Calendars, contacts and address book.** DavMail and Evolution already do this well.
+- **Changing calendars, and contacts.** DavMail and Evolution already do this well.
 - **Permanent deletion, or sending by default.**
 - **Listening on the network.** Use an SSH tunnel.
 - **A graphical interface.**

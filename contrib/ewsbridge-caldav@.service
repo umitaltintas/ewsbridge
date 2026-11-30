@@ -1,0 +1,16 @@
+[Unit]
+Description=ewsbridge CalDAV discovery
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/sh -c 'read -r method path rest; while read -r line && [ "$${#line}" -gt 1 ]; do :; done; case "$$path" in /.well-known/caldav) printf "HTTP/1.1 302 Found\\r\\nLocation: http://127.0.0.1:2080/\\r\\n" ;; *) printf "HTTP/1.1 404 Not Found\\r\\n" ;; esac; printf "Content-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"'
+StandardInput=socket
+StandardError=null
+RuntimeMaxSec=10
+DynamicUser=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=

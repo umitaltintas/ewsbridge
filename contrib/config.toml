@@ -4,5 +4,8 @@ user = 'DOMAIN\user'
 # Read-only until folders are listed here.
 #write = ["INBOX", "Deleted Items"]
 
+# Enables the read-only calendar.
+#caldav = "127.0.0.1:2080"
+
 # Enables sending.
 #smtp = "127.0.0.1:2025"

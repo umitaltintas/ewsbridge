@@ -1,7 +1,9 @@
 mod cache;
 mod config;
+mod dav;
 mod doctor;
 mod ews;
+mod ics;
 mod imap;
 mod mime;
 mod proto;
@@ -35,6 +37,7 @@ variables named after each setting, such as EWSBRIDGE_URL, take precedence:
   user       Exchange login, e.g. DOMAIN\\user (required)
   listen     Loopback IMAP address [127.0.0.1:2143]
   smtp       Loopback address for sending mail [off]
+  caldav     Loopback address for the read-only calendar [off]
   write      Writable folders, * for all [none]
   data       Data directory [~/.local/share/ewsbridge]
   cache_mb   Body cache limit [200]
@@ -49,6 +52,7 @@ pub struct App {
     pub write: Vec<String>,
     pub cache_limit: u64,
     pub smtp: Option<String>,
+    pub caldav: Option<String>,
 }
 
 impl App {
@@ -127,6 +131,7 @@ fn load() -> Result<(Arc<App>, String)> {
         write: c.write,
         cache_limit: u64::from(c.cache_mb) << 20,
         smtp: c.smtp,
+        caldav: c.caldav,
         data: c.data,
     };
     cache::prune(&app.data.join("cache"), app.cache_limit)?;
@@ -199,6 +204,11 @@ fn main() -> Result<()> {
                     let (l, app) = (smtp::bind(&a)?, app.clone());
                     eprintln!("SMTP {a} (sending enabled)");
                     std::thread::spawn(move || smtp::serve(app, l));
+                }
+                if let Some(a) = app.caldav.clone() {
+                    let (l, app) = (smtp::bind(&a)?, app.clone());
+                    eprintln!("CalDAV {a} (read-only)");
+                    std::thread::spawn(move || dav::serve(app, l));
                 }
                 imap::serve(app, &addr)?;
             }

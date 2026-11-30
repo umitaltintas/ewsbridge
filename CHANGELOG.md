@@ -15,6 +15,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - Optional SMTP submission with recipient checks and duplicate protection.
 - `BODYSTRUCTURE`, MIME part fetches, and IMAP `SEARCH` including server-side body search.
 - Non-ASCII folder creation.
+- Read-only calendars over CalDAV.
 - Configuration file, and `ewsbridge doctor`.
 - Recovery when Exchange invalidates the sync state, keeping UIDs.
 - Outcome checks for `COPY`, and recognition of interrupted `COPY` and `APPEND` on retry.

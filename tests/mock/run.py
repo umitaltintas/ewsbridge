@@ -7,6 +7,7 @@ Usage: run.py path/to/ewsbridge
 import base64
 import email
 import email.policy
+import http.client
 import http.server
 import imaplib
 import os
@@ -21,6 +22,7 @@ import tempfile
 import threading
 import time
 from email.message import EmailMessage
+import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape, unescape
 
 TOKEN = "0" * 48
@@ -48,6 +50,7 @@ class Exchange:
         self.extra = {}
         self.down = False
         self.logins = 0
+        self.events, self.limit, self.version = {}, 1000, 1
 
     def add(self, folder, mime):
         i = f"item{len(self.items)}"
@@ -70,6 +73,23 @@ class Exchange:
         )
 
     def FindFolder(self, body):
+        if "0x670A" in body:
+
+            def folder(tag, i, parent):
+                return (
+                    f'<t:{tag}><t:FolderId Id="{i}"/><t:ParentFolderId Id="{parent}"/><t:DisplayName>{i} &amp; co'
+                    "</t:DisplayName><t:TotalCount>1</t:TotalCount><t:ExtendedProperty><t:Value>"
+                    f"2026-01-01T00:00:{self.version:02}Z</t:Value></t:ExtendedProperty></t:{tag}>"
+                )
+
+            return (
+                f"<m:FindFolderResponseMessage {OK}"
+                + folder("CalendarFolder", "cal+/1", "root")
+                + folder("Folder", "deleteditems", "root")
+                + folder("Folder", "sub", "deleteditems")
+                + folder("CalendarFolder", "old", "sub")
+                + "</m:FindFolderResponseMessage>"
+            )
         return "".join(
             f'<t:Folder><t:FolderId Id="{escape(i)}"/><t:ParentFolderId Id="root"/><t:FolderClass>IPF.Note'
             f"</t:FolderClass><t:DisplayName>{escape(n)}</t:DisplayName></t:Folder>"
@@ -106,7 +126,41 @@ class Exchange:
             f"<m:Changes>{changes}</m:Changes></m:SyncFolderItemsResponseMessage>"
         )
 
+    def view(self, body):
+        start, end = re.search(r'StartDate="(.*?)" EndDate="(.*?)"', body).groups()
+        if self.fault == "view" and len([c for c in self.calls if c == "FindItem"]) > 1:
+            return (
+                '<m:FindItemResponseMessage ResponseClass="Error">'
+                "<m:ResponseCode>ErrorServerBusy</m:ResponseCode></m:FindItemResponseMessage>"
+            )
+        hits = [i for i, e in self.events.items() if e["Start"] < end and e["End"] > start]
+        last = str(len(hits) <= self.limit).lower()
+        ids = "".join(
+            f'<t:CalendarItem><t:ItemId Id="{i}" ChangeKey="{self.events[i]["key"]}"/></t:CalendarItem>'
+            for i in hits[: self.limit]
+        )
+        return (
+            f'<m:FindItemResponseMessage {OK}<m:RootFolder IncludesLastItemInRange="{last}">'
+            f"<t:Items>{ids}</t:Items></m:RootFolder></m:FindItemResponseMessage>"
+        )
+
+    def event(self, i):
+        e = self.events.get(i)
+        if not e:
+            c = "ErrorItemNotFound"
+            return f'<m:GetItemResponseMessage ResponseClass="Error"><m:ResponseCode>{c}</m:ResponseCode></m:GetItemResponseMessage>'
+        fields = "".join(f"<t:{k}>{escape(v)}</t:{k}>" for k, v in e.items() if k != "key")
+        return (
+            f'<m:GetItemResponseMessage {OK}<m:Items><t:CalendarItem><t:ItemId Id="{i}" ChangeKey="{e["key"]}"/>'
+            f"{fields}</t:CalendarItem></m:Items></m:GetItemResponseMessage>"
+        )
+
     def GetItem(self, body):
+        if "calendar:UID" in body:
+            return "".join(
+                self.GetItem(f'<t:ItemId Id="{i}"/>') if i in self.items else self.event(i)
+                for i in re.findall(r'<t:ItemId Id="(.*?)"', body)
+            )
         out = ""
         for i in re.findall(r'<t:ItemId Id="(\w+)"', body):
             mime = self.items[i]["mime"]
@@ -125,6 +179,8 @@ class Exchange:
         return out
 
     def FindItem(self, body):
+        if "<m:CalendarView" in body:
+            return self.view(body)
         folder = re.search(r'<m:ParentFolderIds><t:FolderId Id="(.*?)"', body)[1]
         text = unescape(re.search(r'<t:Constant Value="(.*?)"', body)[1], {"&quot;": '"'}).lower()
         offset = int(re.search(r'Offset="(\d+)"', body)[1])
@@ -263,10 +319,10 @@ class Bridge:
     def __init__(self, binary, tmp, port, smtp=True, write=""):
         self.binary, self.tmp = binary, tmp
         ports = []
-        for _ in range(2):
+        for _ in range(3):
             with socket.create_server(("127.0.0.1", 0)) as s:
                 ports.append(s.getsockname()[1])
-        self.imap_port, self.smtp_port = ports
+        self.imap_port, self.smtp_port, self.dav_port = ports
         self.data = tempfile.mkdtemp(dir=tmp)
         self.env = dict(
             os.environ,
@@ -277,6 +333,7 @@ class Bridge:
             EWSBRIDGE_DATA=self.data,
             EWSBRIDGE_WRITE=write,
             EWSBRIDGE_LISTEN=f"127.0.0.1:{ports[0]}",
+            EWSBRIDGE_CALDAV=f"127.0.0.1:{ports[2]}",
         )
         self.env.pop("EWSBRIDGE_SMTP", None)
         if smtp:
@@ -321,6 +378,16 @@ class Bridge:
             return e.smtp_code
         finally:
             c.close()
+
+    def dav(self, method, path, body=None, password=TOKEN, **headers):
+        c = http.client.HTTPConnection("127.0.0.1", self.dav_port, timeout=60)
+        if password:
+            headers["Authorization"] = "Basic " + base64.b64encode(f"x:{password}".encode()).decode()
+        c.request(method, path, body, headers)
+        r = c.getresponse()
+        data = r.read().decode()
+        c.close()
+        return r.status, r.headers, data
 
     def logged(self):
         return open(f"{self.data}/log", errors="replace").read()
@@ -716,6 +783,159 @@ def folders(b):
     check("allowlist applies to decoded names", refused and EX.extra == before)
 
 
+DAV, CAL = "{DAV:}", "{urn:ietf:params:xml:ns:caldav}"
+
+
+def calendar(b):
+    print("# calendar")
+    EX.reset()
+    EX.events = {
+        "e+1": dict(key="k1", UID="uid-1", Subject="A, <b>", Start="2026-03-01T09:00:00Z", End="2026-03-01T10:00:00Z"),
+        "e/2": dict(key="k2", UID="uid-2", Subject="day", IsAllDayEvent="true", Start="2026-06-01T00:00:00Z", End="2026-06-02T00:00:00Z"),
+        "o1": dict(key="k3", UID="s", CalendarItemType="Occurrence", Start="2026-03-02T09:00:00Z", End="2026-03-02T10:00:00Z"),
+        "o2": dict(key="k3", UID="s", CalendarItemType="Exception", OriginalStart="2026-03-09T09:00:00Z", Start="2026-03-10T09:00:00Z", End="2026-03-10T10:00:00Z"),
+    }
+
+    EX.events["r1"] = dict(
+        key="k4", UID="s", RecurrenceId="2026-03-16T09:00:00Z", Start="2026-03-16T09:00:00Z", End="2026-03-16T10:00:00Z"
+    )
+
+    def hrefs(x):
+        return {r.find(DAV + "href").text: r for r in ET.fromstring(x).findall(DAV + "response")}
+
+    code, head, _ = b.dav("GET", "/.well-known/caldav", password=None)
+    where = head["Location"]
+    check("discovery without a password stays on loopback", (code, where) == (302, f"http://127.0.0.1:{b.dav_port}/"))
+    calls = len(EX.calls)
+    for name, pw in (("no", None), ("a wrong", "1" * 48), ("an empty", ":")):
+        code, head, _ = b.dav("PROPFIND", "/calendars/", "<x/>", pw, Depth="1")
+        check(f"{name} password is refused", code == 401 and "Basic" in head["WWW-Authenticate"], code)
+    for m, path in (("OPTIONS", "/"), ("PROPFIND", "/calendars/"), ("GET", "/calendars/eA/eA.ics"), ("GET", "/x")):
+        check(f"{m} {path} without a body needs the password too", b.dav(m, path, password=None)[0] == 401)
+    check("and Exchange is not contacted", len(EX.calls) == calls)
+
+    ask = '<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop>{}</d:prop></d:propfind>'
+    x = b.dav("PROPFIND", "/", ask.format("<d:current-user-principal/>"), Depth="0")[2]
+    check("principal", ET.fromstring(x).find(f".//{DAV}current-user-principal/{DAV}href").text == "/principal/", x)
+    x = b.dav("PROPFIND", "/principal/", ask.format("<c:calendar-home-set/>"), Depth="0")[2]
+    check("home", ET.fromstring(x).find(f".//{CAL}calendar-home-set/{DAV}href").text == "/calendars/", x)
+
+    props = "<d:resourcetype/><d:displayname/><c:supported-calendar-component-set/><d:current-user-privilege-set/>"
+    props += '<s:getctag xmlns:s="http://calendarserver.org/ns/"/><d:nonsense/>'
+
+    def home():
+        x = b.dav("PROPFIND", "/calendars/", ask.format(props), Depth="1")[2]
+        return {k: v for k, v in hrefs(x).items() if v.find(f".//{CAL}calendar") is not None}
+
+    cals = home()
+    check("calendars in the trash are hidden", len(cals) == 1, list(cals))
+    cal, r = cals.popitem()
+    check("display name", r.find(f".//{DAV}displayname").text == "cal+/1 & co")
+    rights = [p.tag for p in r.iter(DAV + "privilege") for p in p]
+    check("read is the only privilege", rights == [DAV + "read"], rights)
+    status = {p.find(DAV + "status").text[9:12]: [x.tag for x in p.find(DAV + "prop")] for p in r.findall(DAV + "propstat")}
+    check("unknown properties are 404", status.get("404") == [DAV + "nonsense"], status)
+    ctag = "{http://calendarserver.org/ns/}getctag"
+    before = r.find(f".//{ctag}").text
+    same = home()[cal].find(f".//{ctag}").text
+    EX.version += 1
+    check("ctag follows changes", before == same != home()[cal].find(f".//{ctag}").text)
+
+    def query(start, end, data="", comp="VEVENT", extra=""):
+        return b.dav(
+            "REPORT",
+            cal,
+            '<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+            f'<d:prop><d:getetag/>{data}</d:prop><c:filter><c:comp-filter name="VCALENDAR">'
+            f'<c:comp-filter name="{comp}"><c:time-range start="{start}" end="{end}"/>{extra}</c:comp-filter>'
+            "</c:comp-filter></c:filter></c:calendar-query>",
+            Depth="1",
+        )
+
+    year = ("20260101T000000Z", "20270101T000000Z")
+    listed = hrefs(query(*year)[2])
+    check("query lists every occurrence once", len(listed) == 5, list(listed))
+    check("query honors the range", len(hrefs(query("20260301T000000Z", "20260303T000000Z")[2])) == 2)
+    EX.limit = 2
+    check("a truncated view is split", set(hrefs(query(*year)[2])) == set(listed))
+    EX.limit = 1000
+    EX.calls.clear()
+    EX.fault = "view"
+    code, _, x = query(*year)
+    check("a partial failure is an error, not a short list", code == 502 and not x, (code, x))
+    EX.fault = None
+    EX.down = True
+    code, head, _ = query(*year)
+    check("an outage is 503", code == 503 and head["Retry-After"])
+    EX.down = False
+    check("other components are empty", not hrefs(query(*year, comp="VTODO")[2]))
+    check("unsupported filters are refused", query(*year, extra="<c:prop-filter name='X'/>")[0] == 403)
+    check("huge ranges are refused", query("19700101T000000Z", "20700101T000000Z")[0] == 403)
+    check("bad ranges are refused", query("x", "y")[0] == 400 and query(*year[::-1])[0] == 403)
+
+    def multiget(*paths):
+        x = b.dav(
+            "REPORT",
+            cal,
+            '<c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/>'
+            f"<c:calendar-data/></d:prop>{''.join(f'<d:href>{p}</d:href>' for p in paths)}</c:calendar-multiget>",
+        )[2]
+        return hrefs(x)
+
+    EX.add("INBOX", mail(1))
+    secret = base64.urlsafe_b64encode(b"item0").decode().rstrip("=")
+    first = list(listed)[0].rsplit("/")[-1]
+    got = multiget(*listed, cal + "eHg.ics", cal + secret + ".ics", "/calendars/eA/" + first, "/nonsense")
+    data = [r.findtext(f".//{CAL}calendar-data") for r in got.values()]
+    found = [x for x in data if x]
+    check("multiget answers every href", len(got) == 9 and len(found) == 5, list(got))
+    check("a mail item is not served", "hello" not in str(data) and got[cal + secret + ".ics"].findtext(DAV + "status"))
+    etags = all(got[h].findtext(f".//{DAV}getetag") == r.findtext(f".//{DAV}getetag") for h, r in listed.items())
+    check("etags agree", etags)
+    uids = sorted(re.search(r"UID:(.*)", x.replace("\r", ""))[1] for x in found)
+    check("UIDs", uids == ["s-20260302T090000Z", "s-20260309T090000Z", "s-20260316T090000Z", "uid-1", "uid-2"], uids)
+    text = "".join(found)
+    check("text is escaped", "SUMMARY:A\\, <b>" in text, text)
+    check("all-day event", "DTSTART;VALUE=DATE:20260601" in text and "DTEND;VALUE=DATE:20260602" in text, text)
+    check("query can return data", query(*year, data="<c:calendar-data/>")[2].count("BEGIN:VEVENT") == 5)
+    path = next(h for h, r in got.items() if "uid-1" in (r.findtext(f".//{CAL}calendar-data") or ""))
+    code, head, x = b.dav("GET", path)
+    etag = listed[path].findtext(f".//{DAV}getetag")
+    check("GET", code == 200 and "BEGIN:VEVENT" in x and head["ETag"] == etag, code)
+    EX.events["e+1"]["key"] = "changed"
+    check("etag follows changes", b.dav("GET", path)[1]["ETag"] != etag)
+
+    EX.calls.clear()
+    for m in ("PUT", "DELETE", "POST", "PROPPATCH", "MKCALENDAR", "MOVE", "COPY", "LOCK"):
+        check(f"{m} is refused", b.dav(m, path, "x")[0] == 403 and b.dav(m, cal, "x")[0] == 403)
+    check("writes never reach Exchange", EX.calls == [], EX.calls)
+    sync = '<d:sync-collection xmlns:d="DAV:"><d:sync-token/><d:prop/></d:sync-collection>'
+    check("sync-collection is refused", b.dav("REPORT", cal, sync)[0] == 403)
+    check("broken XML is refused", b.dav("PROPFIND", cal, "<d:x")[0] == 400)
+
+    def raw(x):
+        with socket.create_connection(("127.0.0.1", b.dav_port), 10) as s:
+            try:
+                s.sendall(x)
+                s.shutdown(socket.SHUT_WR)
+            except OSError:
+                return b""
+            try:
+                return b"".join(iter(lambda: s.recv(4096), b"")).split(b"\r\n")[0][9:12]
+            except ConnectionResetError:
+                return b""
+
+    check("a large body is refused", raw(b"PUT / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n") == b"413")
+    check("no body is read before the password", raw(b"PUT / HTTP/1.1\r\nContent-Length: 10\r\n\r\n") == b"401")
+    check("chunked is refused", raw(b"PUT / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == b"411")
+    twice = b"GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"
+    check("ambiguous lengths are refused", raw(twice) == b"400")
+    check("an endless header is dropped", raw(b"GET / HTTP/1.1\r\nX: " + b"a" * 70000) == b"")
+    check("still alive", b.dav("OPTIONS", "/")[0] == 200)
+    check("no event text in the log", "SUMMARY" not in b.logged() and "uid-1" not in b.logged())
+    EX.reset()
+
+
 def main(binary):
     global PORT
     binary = os.path.abspath(binary)
@@ -749,6 +969,7 @@ def main(binary):
             folders(b)
             recovery(b)
             copies(b)
+            calendar(b)
             disabled(binary, tmp)
             outage(binary, tmp)
             doctor(binary, tmp)

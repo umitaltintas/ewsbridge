@@ -15,7 +15,7 @@ and [FAQ](https://davmail.sourceforge.net/faq.html), except those marked †, wh
 |---|---|---|
 | IMAP, SMTP | Yes | Yes (SMTP off by default) |
 | POP3 | Yes | No |
-| Calendar (CalDAV) with free/busy | Yes | No |
+| Calendar (CalDAV) | Read and write, free/busy | [Read-only](calendar.md) |
 | Contacts (CardDAV) | Yes | No |
 | Global address book (LDAP) | Yes | No |
 | On-premises Exchange (EWS) | Yes | Yes |

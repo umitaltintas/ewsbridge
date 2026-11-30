@@ -117,6 +117,46 @@ pub struct Addr {
     pub email: String,
 }
 
+pub const MAX_VIEW_DAYS: i64 = 366 * 6;
+const VIEW_DAYS: i64 = 60;
+
+pub struct Calendar {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Attendee {
+    pub name: String,
+    pub email: String,
+    pub response: String,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Appointment {
+    pub id: String,
+    pub change_key: String,
+    pub uid: String,
+    pub subject: String,
+    pub location: String,
+    pub body: String,
+    pub start: i64,
+    pub end: i64,
+    pub original: i64,
+    pub modified: i64,
+    pub all_day: bool,
+    pub cancelled: bool,
+    pub recurring: bool,
+    pub response: String,
+    pub show_as: String,
+    pub sensitivity: String,
+    pub reminder: Option<u32>,
+    pub organizer: Attendee,
+    pub attendees: Vec<Attendee>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Meta {
     pub id: String,
@@ -477,6 +517,213 @@ impl Ews {
             "",
             &format!("<m:ItemShape>{shape}</m:ItemShape><m:ItemIds>{l}</m:ItemIds>"),
         )
+    }
+
+    pub fn calendars(&mut self) -> Result<Vec<Calendar>> {
+        let x = self.call(Op::GetFolder, "", r#"<m:FolderShape><t:BaseShape>IdOnly</t:BaseShape></m:FolderShape><m:FolderIds><t:DistinguishedFolderId Id="msgfolderroot"/><t:DistinguishedFolderId Id="deleteditems"/></m:FolderIds>"#)?;
+        let ids = Self::all(&x, Op::GetFolder, 2)?;
+        // 0x670A changes with the contents, 0x670B counts deletions.
+        let x = self.call(Op::FindFolder, r#" Traversal="Deep""#,
+            r#"<m:FolderShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="folder:DisplayName"/><t:FieldURI FieldURI="folder:TotalCount"/><t:FieldURI FieldURI="folder:ParentFolderId"/><t:ExtendedFieldURI PropertyTag="0x670A" PropertyType="SystemTime"/><t:ExtendedFieldURI PropertyTag="0x670B" PropertyType="Integer"/></t:AdditionalProperties></m:FolderShape><m:ParentFolderIds><t:DistinguishedFolderId Id="msgfolderroot"/></m:ParentFolderIds>"#)?;
+        let doc = Document::parse(&x)?;
+        check(&doc)?;
+        Self::succeeded(&doc, Op::FindFolder)?;
+        let all: Vec<_> = doc
+            .descendants()
+            .filter(|n| local(*n, "ParentFolderId").is_some())
+            .map(|n| (attr_id(n, "FolderId"), attr_id(n, "ParentFolderId"), n))
+            .collect();
+        let deleted = |p: &str| {
+            let mut parent = p;
+            for _ in 0..all.len() {
+                if parent == ids[1] {
+                    return true;
+                }
+                match all.iter().find(|f| f.0 == parent) {
+                    Some(f) => parent = &f.1,
+                    None => return false,
+                }
+            }
+            false
+        };
+        Ok(all
+            .iter()
+            .filter(|(_, p, n)| n.tag_name().name() == "CalendarFolder" && !deleted(p))
+            .map(|(id, _, n)| {
+                let ext: Vec<_> = n
+                    .children()
+                    .filter(|c| c.tag_name().name() == "ExtendedProperty")
+                    .map(|c| text(c, "Value"))
+                    .collect();
+                // Without the change time there is no safe way to tell that nothing changed.
+                let fallback = if ext.iter().any(|v| v.contains('T')) {
+                    String::new()
+                } else {
+                    format!("{:?}", std::time::SystemTime::now())
+                };
+                Calendar {
+                    id: id.clone(),
+                    name: text(*n, "DisplayName"),
+                    version: format!("{} {} {fallback}", text(*n, "TotalCount"), ext.join(" ")),
+                }
+            })
+            .collect())
+    }
+
+    fn succeeded(doc: &Document, op: Op) -> Result<()> {
+        let tag = format!("{op:?}ResponseMessage");
+        let m = doc
+            .descendants()
+            .find(|n| n.tag_name().name() == tag)
+            .ok_or_else(|| anyhow!("empty {op:?} response"))?;
+        if code(m) != "NoError" {
+            bail!("{op:?}: {}", code(m))
+        }
+        Ok(())
+    }
+
+    /// Id and change key of every event and occurrence in the range, or an error: never part of them.
+    pub fn calendar_view(&mut self, folder: &str, from: i64, to: i64) -> Result<Vec<(String, String)>> {
+        let (mut v, mut seen) = (Vec::new(), std::collections::HashSet::new());
+        let mut stack = vec![(from, to)];
+        while let Some((a, b)) = stack.pop() {
+            if b - a > VIEW_DAYS * 86400 {
+                stack.push((a + VIEW_DAYS * 86400, b));
+                stack.push((a, a + VIEW_DAYS * 86400));
+                continue;
+            }
+            let x = self.call(Op::FindItem, r#" Traversal="Shallow""#, &format!(
+                r#"<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape><m:CalendarView MaxEntriesReturned="1000" StartDate="{}" EndDate="{}"/><m:ParentFolderIds><t:FolderId Id="{}"/></m:ParentFolderIds>"#,
+                crate::ics::iso(a), crate::ics::iso(b), esc(folder)))?;
+            let doc = Document::parse(&x)?;
+            check(&doc)?;
+            Self::succeeded(&doc, Op::FindItem)?;
+            let last = doc
+                .descendants()
+                .find_map(|n| n.attribute("IncludesLastItemInRange"));
+            if last != Some("true") {
+                if b - a < 60 {
+                    bail!("too many events at one time")
+                }
+                let m = a + (b - a) / 2;
+                stack.push((m, b));
+                stack.push((a, m));
+                continue;
+            }
+            for i in doc
+                .descendants()
+                .filter(|n| n.tag_name().name() == "CalendarItem")
+            {
+                let Some(n) = local(i, "ItemId") else { continue };
+                let id = n.attribute("Id").unwrap_or("").to_string();
+                if seen.insert(id.clone()) {
+                    v.push((id, n.attribute("ChangeKey").unwrap_or("").to_string()));
+                }
+            }
+        }
+        Ok(v)
+    }
+
+    pub fn appointments(&mut self, ids: &[String]) -> Result<Vec<Appointment>> {
+        let fields: String = [
+            "item:Subject",
+            "item:Sensitivity",
+            "item:LastModifiedTime",
+            "item:ReminderIsSet",
+            "item:ReminderMinutesBeforeStart",
+            "item:Body",
+            "calendar:UID",
+            "calendar:Start",
+            "calendar:End",
+            "calendar:OriginalStart",
+            "calendar:RecurrenceId",
+            "calendar:IsAllDayEvent",
+            "calendar:LegacyFreeBusyStatus",
+            "calendar:Location",
+            "calendar:IsCancelled",
+            "calendar:CalendarItemType",
+            "calendar:MyResponseType",
+            "calendar:Organizer",
+            "calendar:RequiredAttendees",
+            "calendar:OptionalAttendees",
+        ]
+        .iter()
+        .map(|f| format!(r#"<t:FieldURI FieldURI="{f}"/>"#))
+        .collect();
+        let x = self.items(ids, &format!("<t:BaseShape>IdOnly</t:BaseShape><t:BodyType>Text</t:BodyType><t:AdditionalProperties>{fields}</t:AdditionalProperties>"))?;
+        let doc = Document::parse(&x)?;
+        check(&doc)?;
+        let mut v = Vec::new();
+        let responses: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "GetItemResponseMessage")
+            .collect();
+        if responses.len() != ids.len() {
+            bail!(
+                "GetItem: expected {} responses, got {}",
+                ids.len(),
+                responses.len()
+            )
+        }
+        for m in responses {
+            match code(m).as_str() {
+                "NoError" => {}
+                "ErrorItemNotFound"
+                | "ErrorInvalidIdMalformed"
+                | "ErrorInvalidId"
+                | "ErrorCalendarOccurrenceIsDeletedFromRecurrence"
+                | "ErrorCalendarOccurrenceIndexIsOutOfRecurrenceRange" => continue,
+                c => bail!("GetItem: {c}"),
+            }
+            let Some(i) = local(m, "Items").and_then(|n| local(n, "CalendarItem")) else {
+                continue;
+            };
+            let time = |k: &str| crate::ics::parse_utc(&text(i, k));
+            let person = |n: Node| Attendee {
+                name: local(n, "Mailbox").map(|b| text(b, "Name")).unwrap_or_default(),
+                email: local(n, "Mailbox")
+                    .map(|b| text(b, "EmailAddress"))
+                    .unwrap_or_default(),
+                response: text(n, "ResponseType"),
+                required: n
+                    .parent()
+                    .is_some_and(|p| p.tag_name().name() == "RequiredAttendees"),
+            };
+            let start = time("Start").context("event without a start")?;
+            v.push(Appointment {
+                id: attr_id(i, "ItemId"),
+                change_key: local(i, "ItemId")
+                    .and_then(|n| n.attribute("ChangeKey"))
+                    .unwrap_or("")
+                    .to_string(),
+                uid: text(i, "UID"),
+                subject: text(i, "Subject"),
+                location: text(i, "Location"),
+                body: text(i, "Body"),
+                start,
+                end: time("End").context("event without an end")?,
+                original: time("OriginalStart").or(time("RecurrenceId")).unwrap_or(start),
+                modified: time("LastModifiedTime").unwrap_or(0),
+                all_day: text(i, "IsAllDayEvent") == "true",
+                cancelled: text(i, "IsCancelled") == "true",
+                // An attendee of a single occurrence gets a lone item that shares the UID of the series.
+                recurring: time("RecurrenceId").is_some()
+                    || matches!(text(i, "CalendarItemType").as_str(), "Occurrence" | "Exception"),
+                response: text(i, "MyResponseType"),
+                show_as: text(i, "LegacyFreeBusyStatus"),
+                sensitivity: text(i, "Sensitivity"),
+                reminder: (text(i, "ReminderIsSet") == "true")
+                    .then(|| text(i, "ReminderMinutesBeforeStart").parse().ok())
+                    .flatten(),
+                organizer: local(i, "Organizer").map(person).unwrap_or_default(),
+                attendees: i
+                    .descendants()
+                    .filter(|n| n.tag_name().name() == "Attendee")
+                    .map(person)
+                    .collect(),
+            });
+        }
+        Ok(v)
     }
 
     pub fn meta(&mut self, ids: &[String]) -> Result<Vec<Meta>> {
