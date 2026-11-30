@@ -1,5 +1,8 @@
 # ewsbridge
 
+[![CI](https://github.com/umitaltintas/ewsbridge/actions/workflows/ci.yml/badge.svg)](https://github.com/umitaltintas/ewsbridge/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+
 A small local IMAP server in front of an **on-premises Microsoft Exchange** mailbox.
 It speaks Exchange Web Services (EWS) with NTLM on one side and IMAP on the other, so
 ordinary mail clients can read, search, organize and optionally send mail when the server
@@ -35,8 +38,23 @@ does not offer IMAP and SMTP.
 - `BODYSTRUCTURE` is computed from the full message, so clients that request it for whole
   folders download those messages.
 
-[DavMail](https://davmail.sourceforge.net/) is mature and covers far more. Evolution
-with `evolution-ews` and Thunderbird can talk to Exchange directly. Try those first.
+## Compared with DavMail
+
+| | [DavMail](https://davmail.sourceforge.net/) | ewsbridge |
+|---|---|---|
+| IMAP and SMTP | Yes | Yes |
+| Calendar, contacts, address book, POP3 | Yes | No |
+| Exchange Online, OAuth, Kerberos | Yes | No |
+| Windows and macOS | Yes | No |
+| Maturity | Many years, many users | New, one tester |
+| Listing messages without downloading them | No (observed in 7.1.0) | Yes |
+| Read-only by default, per-folder write allowlist | Not documented | Yes |
+| Mail clients never see the Exchange password | No | Yes |
+| Language, license | Java, GPL-2.0 | Rust, MIT or Apache-2.0 |
+
+DavMail is mature and covers far more. Evolution with `evolution-ews` and Thunderbird can
+talk to Exchange directly. Try those first. Details, sources and measurements:
+[docs/comparison.md](docs/comparison.md).
 
 ## Before you use it
 
@@ -80,7 +98,7 @@ troubleshooting, and [docs/design.md](docs/design.md) for how it works and its k
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Please report vulnerabilities privately, as
+Plans are in [ROADMAP.md](ROADMAP.md). See [CONTRIBUTING.md](CONTRIBUTING.md). Please report vulnerabilities privately, as
 described in [SECURITY.md](SECURITY.md).
 
 ## License
