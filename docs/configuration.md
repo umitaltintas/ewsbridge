@@ -77,8 +77,10 @@ password and the local IMAP password are in the keyring under the service `ewsbr
 Run `ewsbridge doctor` first. It checks the configuration, keyring, network, TLS, NTLM and
 folder names, and makes at most one login attempt.
 
-- **login is blocked**: Exchange rejected the password once. Run `ewsbridge set-password`,
-  delete `login-blocked` in the data directory, and restart.
+- **login is blocked**: Exchange rejected the login. If the password worked before, ewsbridge
+  tries again after 15 minutes and once more an hour later. To intervene, run
+  `ewsbridge set-password` if the password changed, delete `login-blocked` in the data
+  directory, and restart. With `notify-send` installed, desktop notifications report this.
 - **password changed**: run `ewsbridge set-password` and restart; it is read at startup.
 - **`is not supported`**: the client needs a missing feature. Please open an issue with that
   log line. Log lines have the form `level=warn area=imap msg="..."`, and contain command

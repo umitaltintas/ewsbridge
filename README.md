@@ -25,8 +25,8 @@ does not offer IMAP and SMTP.
 - **Cautious sending.** Off by default. Never resends on its own, and refuses messages
   that Exchange would deliver to anyone other than the envelope recipients.
 - **Your Exchange password stays in the keyring.** Mail clients get a separate local
-  password, and one rejected login (401) stops all further attempts so a typo does not
-  lock your account.
+  password, and one rejected login (401) stops all client requests so a typo does not
+  lock your account. A password that worked before is tried at most twice more.
 
 ## What it does not do
 

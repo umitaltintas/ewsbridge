@@ -576,6 +576,80 @@ def outage(binary, tmp):
     with_login_rejected.stop()
 
 
+def login_recovery(binary, tmp):
+    print("# login recovery")
+    notes = f"{tmp}/notes"
+
+    def said():
+        return open(notes).read() if os.path.exists(notes) else ""
+
+    def until(f, seconds=10):
+        end = time.time() + seconds
+        while time.time() < end and not f():
+            time.sleep(0.05)
+        return f()
+
+    def fresh(retry):
+        open(notes, "w").close()
+        EX.fault = None
+        b = Bridge(binary, tmp, PORT, write="INBOX")
+        b.stop()
+        b.env["EWSBRIDGE_TEST_LOGIN_RETRY"] = retry
+        b.start()
+        return b, f"{b.data}/login-blocked"
+
+    def reject(b):
+        EX.fault, EX.logins = "401", 0
+        EX.calls.clear()
+        b.send(mail(900), [A])
+
+    b, block = fresh("3,3")
+    b.imap().logout()
+    reject(b)
+    first = EX.logins
+    th = [threading.Thread(target=b.send, args=(mail(901 + i), [A])) for i in range(5)]
+    [t.start() for t in th]
+    [t.join() for t in th]
+    check("one rejection, and clients cannot add another", first == 1 and EX.logins == 1, EX.logins)
+    check("pause is notified", until(lambda: "normal ewsbridge Exchange rejected" in said()), said())
+    check("second attempt", until(lambda: EX.logins == 2), EX.logins)
+    check("still blocked", os.path.exists(block) and not EX.calls, EX.calls)
+    EX.fault = None
+    check("last attempt unblocks", until(lambda: not os.path.exists(block)) and EX.logins == 3, EX.logins)
+    check("recovery sends a single read", EX.calls == ["GetFolder"], EX.calls)
+    check("and is notified", until(lambda: "no longer blocked" in said()), said())
+    EX.delivered.clear()
+    check("sending works again", b.send(mail(910), [A]) == 250 and len(EX.delivered) == 1)
+    b.stop()
+
+    b, block = fresh("1,1")
+    b.imap().logout()
+    reject(b)
+    check("gives up after two more attempts", until(lambda: "critical" in said()) and EX.logins == 3, EX.logins)
+    time.sleep(3)
+    check("and stays blocked", EX.logins == 3 and os.path.exists(block), EX.logins)
+    os.remove(block)
+    until(lambda: "no longer blocked" in said())
+    EX.logins = 0
+    b.send(mail(911), [A])
+    time.sleep(4)
+    check("no recovery when it failed ever since", EX.logins == 1 and os.path.exists(block), EX.logins)
+    b.stop()
+    EX.fault, EX.logins = None, 0
+    b.start()
+    time.sleep(4)
+    check("no recovery for a block from before startup", EX.logins == 0 and os.path.exists(block), EX.logins)
+    b.stop()
+
+    b, block = fresh("1,1")
+    reject(b)
+    time.sleep(4)
+    check("a password that never worked is tried once", EX.logins == 1 and os.path.exists(block), EX.logins)
+    check("and that is notified", "critical" in said(), said())
+    EX.fault = None
+    b.stop()
+
+
 def merging(binary, tmp):
     print("# merged copies")
     EX.reset()
@@ -1211,6 +1285,9 @@ def main(binary):
         with open(f"{tmp}/bin/secret-tool", "w") as f:
             f.write(f'#!/bin/sh\n[ "$5" = imap ] && printf {TOKEN} || printf password\n')
         os.chmod(f"{tmp}/bin/secret-tool", 0o755)
+        with open(f"{tmp}/bin/notify-send", "w") as f:
+            f.write(f'#!/bin/sh\nshift 2\necho "$@" >> {tmp}/notes\n')
+        os.chmod(f"{tmp}/bin/notify-send", 0o755)
         subprocess.run(
             "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost"
             f" -addext subjectAltName=DNS:localhost -keyout {tmp}/key.pem -out {tmp}/cert.pem".split(),
@@ -1244,6 +1321,7 @@ def main(binary):
             move_only(binary, tmp)
             disabled(binary, tmp)
             outage(binary, tmp)
+            login_recovery(binary, tmp)
             doctor(binary, tmp)
             check("logs contain no password", TOKEN not in b.logged() and "hello" not in b.logged())
         finally:

@@ -8,6 +8,7 @@ mod imap;
 mod log;
 mod mime;
 mod proto;
+mod recovery;
 mod search;
 mod smtp;
 mod store;
@@ -263,6 +264,8 @@ pub fn run() -> Result<()> {
                     log::info("bridge", format_args!("CalDAV {a} (read-only)"));
                     std::thread::spawn(move || dav::serve(app, l));
                 }
+                let recovering = app.clone();
+                std::thread::spawn(move || recovery::serve(recovering));
                 imap::serve(app, &addr)?;
             }
         }

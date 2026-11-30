@@ -4,7 +4,7 @@ use roxmltree::{Document, Node};
 use std::{
     io::Write,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -74,6 +74,8 @@ pub enum Flag {
     Answered,
 }
 
+pub static PROVEN: AtomicBool = AtomicBool::new(false);
+
 pub struct Config {
     pub url: String,
     pub user: String,
@@ -85,6 +87,7 @@ pub struct Ews {
     cfg: Config,
     easy: Easy,
     last: std::time::Instant,
+    recovering: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -310,13 +313,14 @@ impl Ews {
             cfg,
             easy: Easy::new(),
             last: std::time::Instant::now(),
+            recovering: false,
         })
     }
 
     fn blocked(&self) -> Result<()> {
-        if self.cfg.lock_file.exists() {
+        if !self.recovering && self.cfg.lock_file.exists() {
             bail!(
-                "login is blocked ({}) because the password was rejected; update it, then delete that file",
+                "login is blocked ({}) because Exchange rejected it; run `ewsbridge doctor`",
                 self.cfg.lock_file.display()
             );
         }
@@ -464,7 +468,7 @@ impl Ews {
         let e = &mut self.easy;
         BYTES.fetch_add(e.download_size()? as u64, Ordering::Relaxed);
         match e.response_code()? {
-            200 | 500 => {}
+            200 | 500 => PROVEN.store(true, Ordering::SeqCst),
             401 => {
                 std::fs::write(&self.cfg.lock_file, "401\n")?;
                 bail!(
@@ -474,6 +478,18 @@ impl Ews {
             c => bail!("{name}: HTTP {c}"),
         }
         Ok(out)
+    }
+
+    /// The only request that is sent while the login is blocked.
+    pub fn try_login(&mut self) -> Result<()> {
+        self.recovering = true;
+        let r = self.call(
+            Op::GetFolder,
+            "",
+            r#"<m:FolderShape><t:BaseShape>IdOnly</t:BaseShape></m:FolderShape><m:FolderIds><t:DistinguishedFolderId Id="inbox"/></m:FolderIds>"#,
+        );
+        self.recovering = false;
+        r.map(|_| ())
     }
 
     pub fn probe(&mut self) -> Result<(u32, bool)> {

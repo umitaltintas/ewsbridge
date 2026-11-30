@@ -96,7 +96,7 @@ pub fn run() -> Result<bool> {
         r.fail(
             "login is blocked because Exchange rejected the password",
             &format!(
-                "Run `ewsbridge set-password`, then delete {}.",
+                "If the password changed, run `ewsbridge set-password`. Then delete {} and restart.",
                 lock_file.display()
             ),
         );
