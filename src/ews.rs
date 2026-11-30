@@ -37,8 +37,45 @@ impl Op {
     }
 }
 
+/// A 401 that arrived before the server's challenge, so the password was never sent.
+#[derive(Debug)]
+pub struct Unchallenged;
+impl std::fmt::Display for Unchallenged {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("401 before the password was sent")
+    }
+}
+impl std::error::Error for Unchallenged {}
+
+#[derive(Default)]
+struct Handshake {
+    rejected: u32,
+    challenged: bool,
+}
+impl Handshake {
+    fn header(&mut self, h: &[u8]) {
+        let h = String::from_utf8_lossy(h).to_ascii_lowercase();
+        if let Some(v) = h.strip_prefix("www-authenticate:") {
+            self.challenged |= v
+                .trim()
+                .strip_prefix("ntlm")
+                .is_some_and(|c| !c.trim().is_empty());
+        } else if h.starts_with("http/") && h.split(' ').nth(1) == Some("401") {
+            self.rejected += 1;
+        }
+    }
+}
+
 pub fn is_net(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<curl::Error>().is_some()
+    e.downcast_ref::<curl::Error>().is_some() || e.downcast_ref::<Unchallenged>().is_some()
+}
+
+/// The server cannot have seen the password or the request.
+pub fn is_early(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Unchallenged>().is_some()
+        || e.downcast_ref::<curl::Error>().is_some_and(|c| {
+            c.is_couldnt_resolve_host() || c.is_couldnt_connect() || c.is_ssl_connect_error()
+        })
 }
 
 pub struct SendGrant(());
@@ -327,6 +364,23 @@ impl Ews {
         Ok(())
     }
 
+    fn rejected(&mut self, seen: &Handshake) -> Result<()> {
+        let fresh = self.easy.num_connects().unwrap_or(0);
+        crate::log::warn(
+            "login",
+            format_args!(
+                "401: challenge={} responses={} new_connections={fresh}",
+                seen.challenged, seen.rejected
+            ),
+        );
+        if !seen.challenged {
+            self.easy = Easy::new();
+            return Err(Unchallenged.into());
+        }
+        std::fs::write(&self.cfg.lock_file, "401\n")?;
+        bail!("Exchange rejected the login (401). Further attempts are blocked to avoid locking the account.")
+    }
+
     fn setup(&mut self) -> Result<()> {
         let e = &mut self.easy;
         e.reset();
@@ -392,8 +446,13 @@ impl Ews {
         h.append("Expect:")?;
         e.http_headers(h)?;
         let (mut tail, mut bad) = (Vec::new(), false);
+        let mut seen = Handshake::default();
         {
             let mut t = e.transfer();
+            t.header_function(|h| {
+                seen.header(h);
+                true
+            })?;
             t.progress_function(|_, _, _, _| !stop())?;
             t.write_function(|d| {
                 tail.extend_from_slice(d);
@@ -413,10 +472,7 @@ impl Ews {
         }
         match e.response_code()? {
             200 if !bad => Ok(()),
-            401 => {
-                std::fs::write(&self.cfg.lock_file, "401\n")?;
-                bail!("Exchange rejected the login (401)")
-            }
+            401 => self.rejected(&seen),
             c => bail!("GetStreamingEvents failed (HTTP {c})"),
         }
     }
@@ -432,6 +488,7 @@ impl Ews {
         let name = format!("{op:?}");
         let soap = envelope(&name, attrs, body);
         let mut out = Vec::new();
+        let mut seen = Handshake::default();
         let write = op.writes();
         let stale = self.last.elapsed() > Duration::from_secs(20);
         self.setup()?;
@@ -455,6 +512,10 @@ impl Ews {
         e.http_headers(h)?;
         {
             let mut t = e.transfer();
+            t.header_function(|h| {
+                seen.header(h);
+                true
+            })?;
             t.write_function(|d| {
                 out.extend_from_slice(d);
                 Ok(d.len())
@@ -469,12 +530,7 @@ impl Ews {
         BYTES.fetch_add(e.download_size()? as u64, Ordering::Relaxed);
         match e.response_code()? {
             200 | 500 => PROVEN.store(true, Ordering::SeqCst),
-            401 => {
-                std::fs::write(&self.cfg.lock_file, "401\n")?;
-                bail!(
-                    "Exchange rejected the login (401). Further attempts are blocked to avoid locking the account."
-                );
-            }
+            401 => self.rejected(&seen)?,
             c => bail!("{name}: HTTP {c}"),
         }
         Ok(out)
@@ -1113,10 +1169,7 @@ impl Ews {
         let x = match self.call(Op::CreateItem, r#" MessageDisposition="SendAndSaveCopy""#, &body) {
             Ok(x) => x,
             Err(e) => {
-                let early = e.downcast_ref::<curl::Error>().is_some_and(|c| {
-                    c.is_couldnt_resolve_host() || c.is_couldnt_connect() || c.is_ssl_connect_error()
-                });
-                return Err(if early {
+                return Err(if is_early(&e) {
                     SendError::NotSent(e)
                 } else if self.cfg.lock_file.exists() {
                     SendError::Rejected(e)

@@ -35,7 +35,8 @@ mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
 6. **One 401 stops everything.** If the password has worked since startup, one login request
    is sent after 15 minutes and a last one an hour later, because servers can answer 401
    during an outage. No client request is sent until one succeeds. After that, or with a
-   password that never worked, the user has to intervene.
+   password that never worked, the user has to intervene. A 401 before the server's NTLM
+   challenge does not count: no password was sent, so it is treated as a network failure.
 7. **Recipients must match.** Exchange delivers to the header recipients, SMTP to the envelope.
    A message goes out only if both are the same set; envelope-only recipients become Bcc.
    `merge_copies` is the one exception, and sends to exactly the To and Cc addresses.

@@ -1,4 +1,4 @@
-use crate::ews::PROVEN;
+use crate::ews::{PROVEN, is_early};
 use crate::{App, log};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -66,7 +66,7 @@ pub fn serve(app: Arc<App>) {
             if left.first().is_none_or(|d| since.elapsed() < *d) || !file.exists() {
                 continue;
             }
-            left.remove(0);
+            let delay = left.remove(0);
             match app.ews().and_then(|mut e| e.try_login()) {
                 Ok(()) => {
                     if let Err(e) = std::fs::remove_file(&file)
@@ -74,6 +74,10 @@ pub fn serve(app: Arc<App>) {
                     {
                         log::warn("login", format_args!("cannot remove login-blocked: {e}"));
                     }
+                }
+                Err(e) if is_early(&e) => {
+                    log::warn("login", format_args!("attempt did not reach the login: {e:#}"));
+                    left.insert(0, delay);
                 }
                 Err(e) => {
                     log::warn("login", format_args!("attempt failed: {e:#}"));

@@ -363,6 +363,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         kind = base64.b64decode(auth[5:])[8] if auth.startswith("NTLM ") else 0
         if kind == 3:
             EX.logins += 1
+        if EX.fault == "unchallenged":
+            return self.reply(401, headers=[("WWW-Authenticate", "NTLM")])
         if EX.fault == "401" and kind == 3:
             return self.reply(401, headers=[("WWW-Authenticate", "NTLM")])
         if kind == 3:
@@ -639,6 +641,33 @@ def login_recovery(binary, tmp):
     b.start()
     time.sleep(4)
     check("no recovery for a block from before startup", EX.logins == 0 and os.path.exists(block), EX.logins)
+    b.stop()
+
+    b, block = fresh("1,1")
+    EX.fault, EX.logins = "unchallenged", 0
+    EX.delivered.clear()
+    code = b.send(mail(920), [A])
+    check("401 without a challenge is temporary", code == 451 and EX.logins == 0, (code, EX.logins))
+    check("and does not block", not os.path.exists(block) and "challenge=false" in b.logged(), b.logged())
+    EX.fault = None
+    check("then it is sent once", b.send(mail(920), [A]) == 250 and len(EX.delivered) == 1, EX.delivered)
+    c = b.imap()
+    c.select("INBOX")
+    EX.fault = "unchallenged"
+    try:
+        c.list()
+        check("IMAP closes the connection", False)
+    except imaplib.IMAP4.abort:
+        check("IMAP closes the connection", not os.path.exists(block))
+    EX.fault = None
+    check("and the next one works", b.imap().noop()[0] == "OK")
+    reject(b)
+    check("a rejected password still blocks", os.path.exists(block) and "challenge=true" in b.logged(), b.logged())
+    EX.fault, EX.logins = "unchallenged", 0
+    time.sleep(5)
+    check("attempts without a login are not counted", os.path.exists(block) and EX.logins == 0 and "critical" not in said(), said())
+    EX.fault = None
+    check("so recovery still works", until(lambda: not os.path.exists(block)) and EX.logins == 1, EX.logins)
     b.stop()
 
     b, block = fresh("1,1")
