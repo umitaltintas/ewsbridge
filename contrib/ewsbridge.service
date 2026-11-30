@@ -1,5 +1,6 @@
 [Unit]
 Description=ewsbridge: local IMAP bridge for Exchange
+After=graphical-session.target
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -11,4 +12,4 @@ UMask=0077
 NoNewPrivileges=true
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

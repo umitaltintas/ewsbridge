@@ -486,7 +486,7 @@ def sending(b):
     case("To and Cc", mail(2, cc=B), [A, B], 250, [[A, B]])
     case("Bcc from the envelope", mail(3), [A, B, C], 250, [[A, B, C]])
     case("Bcc header without envelope entry is dropped", mail(4, extra=f"Bcc: {C}\r\n"), [A], 250, [[A]])
-    case("per-recipient copies are refused", mail(5, to=f"{A}, {B}"), [A], 550, [])
+    case("per-recipient copies are refused", mail(5, to=f"{A}, {B}", extra="X-Mailer: Mailspring\r\nDate: x\r\n"), [A], 550, [])
     case("Resent headers are refused", mail(6, extra=f"Resent-To: {C}\r\n"), [A], 550, [])
     case("group syntax", mail(7, to="undisclosed-recipients:;"), [A], 250, [[A]])
     case("same message is not sent twice", mail(1), [A], 250, [])
@@ -563,6 +563,53 @@ def outage(binary, tmp):
     check("401 is never retried", all(c in (451, 554) for c in codes) and not EX.calls, (codes, EX.calls))
     check("login stays blocked", os.path.exists(f"{with_login_rejected.data}/login-blocked"))
     with_login_rejected.stop()
+
+
+def merging(binary, tmp):
+    print("# merged copies")
+    EX.reset()
+    b = Bridge(binary, tmp, PORT)
+    b.stop()
+    b.env["EWSBRIDGE_MERGE_COPIES"] = "true"
+    b.start()
+    mailer = "X-Mailer: Mailspring\r\nDate: Mon, 30 Nov 2026 10:00:00 +0000\r\n"
+
+    def copy(i, rcpt, to=f"{A}, {B}", cc=C, extra=mailer):
+        return b.send(mail(i, to=to, cc=cc, extra=extra, body=f"for {rcpt}"), rcpt if isinstance(rcpt, list) else [rcpt])
+
+    def sent():
+        return [d[0] for d in EX.delivered]
+
+    codes = [copy(60, r) for r in (B, A, C)]
+    check("copies become one message to everyone", codes == [250] * 3 and sent() == [[A, B, C]], (codes, sent()))
+    check("with the first body and unchanged headers", b"for " + B.encode() in EX.delivered[0][1] and b"Bcc" not in EX.delivered[0][1])
+    EX.delivered.clear()
+    later = mailer.replace("10:00", "10:05")
+    check("a later attempt is refused, not swallowed", copy(60, A, extra=later) == 554 and not sent())
+    check("Bcc copies are refused", copy(61, "d@example.invalid") == 550 and not sent())
+    check("other clients are still refused", copy(62, A, extra=later.replace("Mailspring", "Other")) == 550 and not sent())
+    check("without a date too", copy(63, A, extra="X-Mailer: Mailspring\r\n") == 550 and not sent())
+    check("several recipients are not a copy", copy(64, [A, B]) == 550 and not sent())
+    twice = mailer + "X-Mailer: Mailspring\r\n"
+    check("ambiguous headers are refused", copy(65, A, extra=twice) == 550 and not sent())
+    check("a complete message is not affected", copy(66, [A, B, C]) == 250 and sent() == [[A, B, C]])
+    EX.delivered.clear()
+    EX.fault = "ErrorX"
+    check("a rejected copy is reported", copy(67, A) == 554 and not sent())
+    EX.fault = None
+    check("and can be sent again", copy(67, A, extra=later) == 250 and sent() == [[A, B, C]], sent())
+    EX.delivered.clear()
+    EX.fault = "lose-after"
+    codes = [copy(68, A), copy(68, B)]
+    EX.fault = None
+    check("response lost: still one message", codes == [250, 250] and sent() == [[A, B, C]], (codes, sent()))
+    EX.delivered.clear()
+    b.stop()
+    b.start()
+    check("merging survives a restart", copy(68, C) == 250 and not sent())
+    check("addresses compare without case", copy(69, A.upper()) == 250 and sent() == [[A, B, C]], sent())
+    b.stop()
+    EX.reset()
 
 
 def disabled(binary, tmp):
@@ -1145,6 +1192,7 @@ def main(binary):
             push(b)
             moves(b)
             calendar(b)
+            merging(binary, tmp)
             disabled(binary, tmp)
             outage(binary, tmp)
             doctor(binary, tmp)

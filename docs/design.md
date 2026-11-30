@@ -34,6 +34,7 @@ mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
 6. **One 401 stops everything** until the user intervenes.
 7. **Recipients must match.** Exchange delivers to the header recipients, SMTP to the envelope.
    A message goes out only if both are the same set; envelope-only recipients become Bcc.
+   `merge_copies` is the one exception, and sends to exactly the To and Cc addresses.
 8. **No message content or credentials in logs.**
 
 ## Known limits

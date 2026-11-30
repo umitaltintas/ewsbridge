@@ -8,13 +8,22 @@ pub struct Config {
     pub listen: String,
     pub smtp: Option<String>,
     pub caldav: Option<String>,
+    pub merge_copies: bool,
     pub write: Vec<String>,
     pub data: PathBuf,
     pub cache_mb: u32,
 }
 
-const KEYS: [&str; 8] = [
-    "url", "user", "listen", "smtp", "caldav", "write", "data", "cache_mb",
+const KEYS: [&str; 9] = [
+    "merge_copies",
+    "url",
+    "user",
+    "listen",
+    "smtp",
+    "caldav",
+    "write",
+    "data",
+    "cache_mb",
 ];
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -103,6 +112,16 @@ fn build(t: &toml::Table, env: Env) -> Result<Config> {
             .context("write must be a list of folder names")?,
         (None, None) => Vec::new(),
     };
+    let merge_copies = match (var("merge_copies"), t.get("merge_copies")) {
+        (Some(v), _) => match v.as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" | "" => Some(false),
+            _ => None,
+        },
+        (None, Some(v)) => v.as_bool(),
+        (None, None) => Some(false),
+    }
+    .context("merge_copies must be true or false")?;
     let cache_mb = match (var("cache_mb"), t.get("cache_mb")) {
         (Some(v), _) => v.parse().ok(),
         (None, Some(v)) => v.as_integer().and_then(|i| i.try_into().ok()),
@@ -122,6 +141,7 @@ fn build(t: &toml::Table, env: Env) -> Result<Config> {
         listen: text("listen")?.unwrap_or_else(|| "127.0.0.1:2143".into()),
         smtp: text("smtp")?,
         caldav: text("caldav")?,
+        merge_copies,
         write,
         data,
         cache_mb,
@@ -147,6 +167,7 @@ mod tests {
     fn defaults_are_safe() {
         let c = cfg(MIN, &[]).unwrap();
         assert_eq!(c.user, "D\\u");
+        assert!(!c.merge_copies);
         assert!(c.write.is_empty() && c.smtp.is_none() && c.caldav.is_none());
         assert_eq!(
             (c.listen.as_str(), c.cache_mb, c.data),

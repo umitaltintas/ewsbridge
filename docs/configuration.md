@@ -18,6 +18,7 @@ smtp = "127.0.0.1:2025"
 | `listen` | `EWSBRIDGE_LISTEN` | `127.0.0.1:2143` | Must be a loopback address. |
 | `smtp` | `EWSBRIDGE_SMTP` | off | Loopback address for the SMTP server. Enables sending. |
 | `caldav` | `EWSBRIDGE_CALDAV` | off | Loopback address for the read-only [calendar](calendar.md). |
+| `merge_copies` | `EWSBRIDGE_MERGE_COPIES` | `false` | See [tracking](#open-and-link-tracking). |
 | `write` | `EWSBRIDGE_WRITE` | none | Writable folders; `*` allows all. The variable is comma-separated. |
 | `data` | `EWSBRIDGE_DATA` | `~/.local/share/ewsbridge` | Database and cache. One process per directory. |
 | `cache_mb` | `EWSBRIDGE_CACHE_MB` | `200` | Body cache limit, least recently used first out. |
@@ -49,6 +50,20 @@ Exchange stores the sent copy. Replies a client may show:
 | 550 | Refused locally, e.g. To/Cc list someone the message is not addressed to. Usually open or link tracking, which sends each recipient a separate copy. |
 | 554 rejected | Exchange refused it; nothing was sent |
 | 554 outcome unknown | The response was lost and no sent copy was found. **Check with the recipient or the sent folder before sending again.** |
+
+## Open and link tracking
+
+With tracking on, Mailspring sends every recipient a separate copy, each listing everyone in
+To and Cc. Exchange delivers a message to all listed recipients, so passing the copies on
+would deliver it to everyone several times. They are refused, unless `merge_copies = true`:
+the first copy then goes to everyone in To and Cc once, and the others are accepted without
+being sent.
+
+- The one message carries the tracking links of the first recipient, so opens and clicks by
+  anyone are attributed to that person.
+- Bcc is refused. If other copies were accepted before it, To and Cc have received the message.
+- A second attempt to send the same message within a day is refused.
+- Only single-recipient copies whose `X-Mailer` is `Mailspring` are merged.
 
 ## Data on disk
 

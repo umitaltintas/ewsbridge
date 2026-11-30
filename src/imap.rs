@@ -101,7 +101,7 @@ pub fn serve(app: Arc<App>, addr: &str) -> Result<()> {
     if !l.local_addr()?.ip().is_loopback() {
         bail!("refusing to listen on a non-loopback address")
     }
-    log::warn(
+    log::info(
         "imap",
         format_args!("IMAP {addr} ({} writable folders)", app.write.len()),
     );

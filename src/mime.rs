@@ -333,9 +333,17 @@ pub fn meta(head: &[u8]) -> Meta {
 pub struct Outgoing {
     pub mime: Vec<u8>,
     pub message_id: String,
+    pub rcpt: Vec<String>,
+    /// Identifies one composition when the client sends a copy of it per recipient.
+    pub merged: Option<String>,
 }
 
+#[cfg(any(test, fuzzing))]
 pub fn outgoing(raw: &[u8], rcpt: &[String]) -> Result<Outgoing, String> {
+    prepare(raw, rcpt, false)
+}
+
+pub fn prepare(raw: &[u8], rcpt: &[String], merge: bool) -> Result<Outgoing, String> {
     let (he, bs) = header_end(raw);
     let mut head: Vec<u8> = Vec::new();
     let mut skip = false;
@@ -359,9 +367,9 @@ pub fn outgoing(raw: &[u8], rcpt: &[String]) -> Result<Outgoing, String> {
     if !head.ends_with(b"\n") {
         head.extend_from_slice(b"\r\n");
     }
-    let names: Vec<String> = unfold(&head).into_iter().map(|h| h.0).collect();
+    let fields = unfold(&head);
     for k in ["to", "cc", "from", "message-id"] {
-        if names.iter().filter(|n| *n == k).count() > 1 {
+        if fields.iter().filter(|n| n.0 == k).count() > 1 {
             return Err(format!("duplicate {k} header"));
         }
     }
@@ -378,6 +386,29 @@ pub fn outgoing(raw: &[u8], rcpt: &[String]) -> Result<Outgoing, String> {
         }
     }
     let want: Vec<String> = rcpt.iter().map(|r| r.to_ascii_lowercase()).collect();
+    let mut rcpt = rcpt.to_vec();
+    let mut want = want;
+    let mut merged = None;
+    let partial = listed.iter().any(|l| !want.contains(l));
+    if let (true, true, [one]) = (merge, partial, &want[..]) {
+        let get = |k: &str| {
+            let mut v = fields.iter().filter(|h| h.0 == k).map(|h| h.1.as_str());
+            v.next().filter(|_| v.next().is_none()).unwrap_or("")
+        };
+        if get("x-mailer") == "Mailspring" && !get("message-id").is_empty() && !get("date").is_empty() {
+            if !listed.contains(one) {
+                return Err(
+                    "Bcc cannot be combined with open/link tracking; nothing was sent to this recipient"
+                        .into(),
+                );
+            }
+            merged = Some(get("date").to_string());
+            rcpt = listed.clone();
+            rcpt.sort();
+            rcpt.dedup();
+            want = rcpt.clone();
+        }
+    }
     if listed.iter().any(|l| !want.contains(l)) {
         return Err("To and Cc list someone this message is not addressed to; turn off open/link tracking in the mail client".into());
     }
@@ -406,7 +437,12 @@ pub fn outgoing(raw: &[u8], rcpt: &[String]) -> Result<Outgoing, String> {
     mime.extend_from_slice(&head);
     mime.extend_from_slice(b"\r\n");
     mime.extend_from_slice(&raw[bs..]);
-    Ok(Outgoing { mime, message_id })
+    Ok(Outgoing {
+        mime,
+        message_id,
+        rcpt,
+        merged,
+    })
 }
 
 pub fn valid(e: &str) -> bool {
