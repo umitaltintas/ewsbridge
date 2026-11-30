@@ -1,0 +1,6 @@
+/target*
+*.db
+*.db-*
+*.eml
+.env*
+__pycache__/

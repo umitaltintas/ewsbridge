@@ -1,0 +1,705 @@
+use anyhow::{Context, Result, anyhow, bail};
+use curl::easy::{Auth, Easy, List};
+use roxmltree::{Document, Node};
+use std::{
+    io::Write,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+pub static BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    FindFolder,
+    GetFolder,
+    SyncFolderItems,
+    GetItem,
+    UpdateItem,
+    MoveItem,
+    CopyItem,
+    DeleteItem,
+    CreateItem,
+    CreateFolder,
+}
+
+impl Op {
+    fn writes(self) -> bool {
+        !matches!(
+            self,
+            Op::FindFolder | Op::GetFolder | Op::SyncFolderItems | Op::GetItem
+        )
+    }
+}
+
+pub fn is_net(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<curl::Error>().is_some()
+}
+
+pub struct Grant(());
+impl Grant {
+    pub fn check(list: &str, path: &str) -> Result<Grant> {
+        if list
+            .split(',')
+            .map(str::trim)
+            .any(|x| !x.is_empty() && (x == "*" || x == path))
+        {
+            return Ok(Grant(()));
+        }
+        bail!("[NOPERM] read-only")
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Flag {
+    Seen,
+    Flagged,
+    Answered,
+}
+
+pub struct Config {
+    pub url: String,
+    pub user: String,
+    pub password: String,
+    pub lock_file: PathBuf,
+}
+
+pub struct Ews {
+    cfg: Config,
+    easy: Easy,
+    last: std::time::Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct Folder {
+    pub id: String,
+    pub parent: String,
+    pub name: String,
+    pub role: Option<&'static str>,
+}
+
+#[derive(Debug)]
+pub enum Change {
+    Upsert {
+        id: String,
+        received: String,
+        read: bool,
+        size: u64,
+        flagged: bool,
+        answered: bool,
+    },
+    Read {
+        id: String,
+        read: bool,
+    },
+    Delete {
+        id: String,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Addr {
+    pub name: String,
+    pub email: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Meta {
+    pub id: String,
+    pub subject: String,
+    pub sent: String,
+    pub from: Vec<Addr>,
+    pub sender: Vec<Addr>,
+    pub reply_to: Vec<Addr>,
+    pub to: Vec<Addr>,
+    pub cc: Vec<Addr>,
+    pub message_id: String,
+    pub in_reply_to: String,
+    pub references: String,
+    pub headers: String,
+}
+
+pub fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn local<'a>(n: Node<'a, 'a>, name: &str) -> Option<Node<'a, 'a>> {
+    n.children().find(|c| c.tag_name().name() == name)
+}
+fn text(n: Node, name: &str) -> String {
+    n.children()
+        .find(|c| c.tag_name().name() == name)
+        .and_then(|c| c.text())
+        .unwrap_or("")
+        .to_string()
+}
+fn attr_id(n: Node, name: &str) -> String {
+    n.children()
+        .find(|c| c.tag_name().name() == name)
+        .and_then(|c| c.attribute("Id"))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn sanitize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("&#") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        match rest.find(';').filter(|e| *e <= 10) {
+            Some(end) => {
+                let body = &rest[2..end];
+                let n = match body.strip_prefix(['x', 'X']) {
+                    Some(h) => u32::from_str_radix(h, 16).ok(),
+                    None => body.parse().ok(),
+                };
+                let valid = n.is_some_and(|n| {
+                    matches!(n, 9 | 10 | 13)
+                        || (0x20..=0xD7FF).contains(&n)
+                        || (0xE000..=0xFFFD).contains(&n)
+                        || (0x10000..=0x10FFFF).contains(&n)
+                });
+                if valid {
+                    out.push_str(&rest[..=end])
+                }
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push_str("&amp;#");
+                rest = &rest[2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out.retain(|c| c >= ' ' || matches!(c, '\t' | '\n' | '\r'));
+    out
+}
+
+fn find(h: &[u8], n: &[u8]) -> Option<usize> {
+    h.windows(n.len()).position(|w| w == n)
+}
+
+fn mime_range(x: &[u8]) -> Option<std::ops::Range<usize>> {
+    let tag = find(x, b"MimeContent")?;
+    find(&x[..tag], b"ResponseClass=\"Success\"")?;
+    let gt = tag + x[tag..].iter().position(|b| *b == b'>')?;
+    if x[gt - 1] == b'/' {
+        return None;
+    }
+    let end = gt + 1 + x[gt + 1..].iter().position(|b| *b == b'<')?;
+    let close = &x[end..(end + 32).min(x.len())];
+    if !close.starts_with(b"</") || find(close, b"MimeContent>").is_none() {
+        return None;
+    }
+    Some(gt + 1..end)
+}
+
+fn decode_base64(x: &[u8], out: &mut impl Write) -> Result<()> {
+    use base64::Engine;
+    let e = &base64::engine::general_purpose::STANDARD;
+    let (mut b, mut o) = (Vec::with_capacity(65536), vec![0u8; 49152]);
+    for c in x.iter().filter(|c| !c.is_ascii_whitespace()) {
+        b.push(*c);
+        if b.len() == 65536 {
+            let n = e.decode_slice(&b, &mut o)?;
+            out.write_all(&o[..n])?;
+            b.clear();
+        }
+    }
+    let n = e.decode_slice(&b, &mut o)?;
+    out.write_all(&o[..n])?;
+    Ok(())
+}
+
+fn check(doc: &Document) -> Result<()> {
+    if let Some(f) = doc.descendants().find(|n| n.tag_name().name() == "faultstring") {
+        bail!("SOAP fault: {}", f.text().unwrap_or("?"));
+    }
+    Ok(())
+}
+
+fn code<'a>(n: Node<'a, 'a>) -> String {
+    text(n, "ResponseCode")
+}
+
+impl Ews {
+    pub fn new(cfg: Config) -> Result<Self> {
+        Ok(Self {
+            cfg,
+            easy: Easy::new(),
+            last: std::time::Instant::now(),
+        })
+    }
+
+    fn call(&mut self, op: Op, attrs: &str, body: &str) -> Result<String> {
+        Ok(sanitize(&String::from_utf8_lossy(
+            &self.call_raw(op, attrs, body)?,
+        )))
+    }
+
+    fn call_raw(&mut self, op: Op, attrs: &str, body: &str) -> Result<Vec<u8>> {
+        if self.cfg.lock_file.exists() {
+            bail!(
+                "login is blocked ({}) because the password was rejected; update it, then delete that file",
+                self.cfg.lock_file.display()
+            );
+        }
+        let name = format!("{op:?}");
+        let soap = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Header><t:RequestServerVersion Version="Exchange2013_SP1"/></s:Header><s:Body><m:{name}{attrs}>{body}</m:{name}></s:Body></s:Envelope>"#
+        );
+        let mut out = Vec::new();
+        let write = op.writes();
+        let stale = self.last.elapsed() > Duration::from_secs(20);
+        let e = &mut self.easy;
+        e.reset();
+        e.url(&self.cfg.url)?;
+        e.http_version(curl::easy::HttpVersion::V11)?; // NTLM authenticates the TCP connection
+        e.http_auth(Auth::new().ntlm(true))?;
+        e.username(&self.cfg.user)?;
+        e.password(&self.cfg.password)?;
+        e.follow_location(false)?;
+        // Tests only: redirects the TCP connection. TLS is still verified against the original name.
+        if let Ok(v) = std::env::var("EWSBRIDGE_CONNECT_TO") {
+            let mut l = List::new();
+            l.append(&v)?;
+            e.connect_to(l)?;
+        }
+        e.connect_timeout(Duration::from_secs(20))?;
+        e.low_speed_limit(1)?;
+        e.low_speed_time(Duration::from_secs(60))?;
+        e.accept_encoding("gzip")?;
+        e.post(true)?;
+        let mut body = std::io::Cursor::new(soap.as_bytes());
+        if write {
+            // libcurl silently retries requests on dropped connections, which would duplicate messages. A body
+            // that cannot be rewound (no seek callback) makes it fail instead once the body was sent.
+            e.post_field_size(soap.len() as u64)?;
+            e.fresh_connect(stale)?;
+        } else {
+            e.post_fields_copy(soap.as_bytes())?;
+        }
+        let mut h = List::new();
+        h.append("Content-Type: text/xml; charset=utf-8")?;
+        h.append("Expect:")?;
+        e.http_headers(h)?;
+        {
+            let mut t = e.transfer();
+            t.write_function(|d| {
+                out.extend_from_slice(d);
+                Ok(d.len())
+            })?;
+            if write {
+                t.read_function(|b| Ok(std::io::Read::read(&mut body, b).unwrap_or(0)))?
+            }
+            t.perform().with_context(|| format!("{name} request"))?;
+        }
+        self.last = std::time::Instant::now();
+        let e = &mut self.easy;
+        BYTES.fetch_add(e.download_size()? as u64, Ordering::Relaxed);
+        match e.response_code()? {
+            200 | 500 => {}
+            401 => {
+                std::fs::write(&self.cfg.lock_file, "401\n")?;
+                bail!(
+                    "Exchange rejected the login (401). Further attempts are blocked to avoid locking the account."
+                );
+            }
+            c => bail!("{name}: HTTP {c}"),
+        }
+        Ok(out)
+    }
+
+    pub fn folders(&mut self) -> Result<Vec<Folder>> {
+        const ROLES: [(&str, &str); 5] = [
+            ("inbox", "INBOX"),
+            ("sentitems", "\\Sent"),
+            ("drafts", "\\Drafts"),
+            ("deleteditems", "\\Trash"),
+            ("junkemail", "\\Junk"),
+        ];
+        let ids: String = ROLES
+            .iter()
+            .map(|(d, _)| format!(r#"<t:DistinguishedFolderId Id="{d}"/>"#))
+            .collect();
+        let x = self.call(Op::GetFolder, "", &format!(
+            "<m:FolderShape><t:BaseShape>IdOnly</t:BaseShape></m:FolderShape><m:FolderIds>{ids}</m:FolderIds>"))?;
+        let doc = Document::parse(&x)?;
+        check(&doc)?;
+        let msgs: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "GetFolderResponseMessage")
+            .collect();
+        let mut roles = Vec::new();
+        for (m, (_, r)) in msgs.iter().zip(ROLES) {
+            if let Some(f) = m.descendants().find(|n| n.tag_name().name() == "FolderId") {
+                roles.push((f.attribute("Id").unwrap_or("").to_string(), r));
+            }
+        }
+        let x = self.call(Op::FindFolder, r#" Traversal="Deep""#,
+            r#"<m:FolderShape><t:BaseShape>Default</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="folder:FolderClass"/><t:FieldURI FieldURI="folder:ParentFolderId"/></t:AdditionalProperties></m:FolderShape><m:ParentFolderIds><t:DistinguishedFolderId Id="msgfolderroot"/></m:ParentFolderIds>"#)?;
+        let doc = Document::parse(&x)?;
+        check(&doc)?;
+        let mut v = Vec::new();
+        for n in doc.descendants().filter(|n| n.tag_name().name() == "Folder") {
+            let class = text(n, "FolderClass");
+            let id = attr_id(n, "FolderId");
+            let role = roles.iter().find(|r| r.0 == id).map(|r| r.1);
+            if role.is_none() && class != "IPF.Note" {
+                continue;
+            }
+            v.push(Folder {
+                id,
+                parent: attr_id(n, "ParentFolderId"),
+                name: text(n, "DisplayName"),
+                role,
+            });
+        }
+        Ok(v)
+    }
+
+    pub fn sync(&mut self, folder: &str, state: &str) -> Result<(String, Vec<Change>, bool)> {
+        let st = if state.is_empty() {
+            String::new()
+        } else {
+            format!("<m:SyncState>{}</m:SyncState>", esc(state))
+        };
+        let x = self.call(Op::SyncFolderItems, "", &format!(
+            r#"<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:DateTimeReceived"/><t:FieldURI FieldURI="item:Size"/><t:FieldURI FieldURI="message:IsRead"/><t:ExtendedFieldURI PropertyTag="0x1090" PropertyType="Integer"/><t:ExtendedFieldURI PropertyTag="0x1081" PropertyType="Integer"/></t:AdditionalProperties></m:ItemShape><m:SyncFolderId><t:FolderId Id="{}"/></m:SyncFolderId>{st}<m:MaxChangesReturned>512</m:MaxChangesReturned>"#, esc(folder)))?;
+        let doc = Document::parse(&x)?;
+        check(&doc)?;
+        let m = doc
+            .descendants()
+            .find(|n| n.tag_name().name() == "SyncFolderItemsResponseMessage")
+            .ok_or_else(|| anyhow!("empty SyncFolderItems response"))?;
+        if code(m) != "NoError" {
+            bail!("SyncFolderItems: {}", code(m))
+        }
+        let mut ch = Vec::new();
+        if let Some(c) = local(m, "Changes") {
+            for n in c.children().filter(|n| n.is_element()) {
+                match n.tag_name().name() {
+                    "Create" | "Update" => {
+                        let Some(i) = n.children().find(|c| c.is_element()) else {
+                            continue;
+                        };
+                        let ext = |tag: &str| {
+                            i.children()
+                                .filter(|c| c.tag_name().name() == "ExtendedProperty")
+                                .find(|c| {
+                                    local(*c, "ExtendedFieldURI").and_then(|u| u.attribute("PropertyTag"))
+                                        == Some(tag)
+                                })
+                                .map(|c| text(c, "Value"))
+                                .unwrap_or_default()
+                        };
+                        ch.push(Change::Upsert {
+                            id: attr_id(i, "ItemId"),
+                            received: text(i, "DateTimeReceived"),
+                            read: text(i, "IsRead") != "false",
+                            size: text(i, "Size").parse().unwrap_or(0),
+                            flagged: ext("0x1090") == "2",
+                            answered: matches!(ext("0x1081").as_str(), "102" | "103"),
+                        });
+                    }
+                    "ReadFlagChange" => ch.push(Change::Read {
+                        id: attr_id(n, "ItemId"),
+                        read: text(n, "IsRead") == "true",
+                    }),
+                    "Delete" => ch.push(Change::Delete {
+                        id: attr_id(n, "ItemId"),
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        Ok((
+            text(m, "SyncState"),
+            ch,
+            text(m, "IncludesLastItemInRange") == "true",
+        ))
+    }
+
+    fn items(&mut self, ids: &[String], shape: &str) -> Result<String> {
+        let l: String = ids
+            .iter()
+            .map(|i| format!(r#"<t:ItemId Id="{}"/>"#, esc(i)))
+            .collect();
+        self.call(
+            Op::GetItem,
+            "",
+            &format!("<m:ItemShape>{shape}</m:ItemShape><m:ItemIds>{l}</m:ItemIds>"),
+        )
+    }
+
+    pub fn meta(&mut self, ids: &[String]) -> Result<Vec<Meta>> {
+        let fields: String = [
+            "item:Subject",
+            "item:DateTimeSent",
+            "message:From",
+            "message:Sender",
+            "message:ReplyTo",
+            "message:ToRecipients",
+            "message:CcRecipients",
+            "message:InternetMessageId",
+            "item:InReplyTo",
+            "message:References",
+        ]
+        .iter()
+        .map(|f| format!(r#"<t:FieldURI FieldURI="{f}"/>"#))
+        .collect();
+        let x = self.items(ids, &format!(r#"<t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>{fields}<t:ExtendedFieldURI PropertyTag="0x007D" PropertyType="String"/></t:AdditionalProperties>"#))?;
+        let doc = Document::parse(&x)?;
+        check(&doc)?;
+        let mut v = Vec::new();
+        for m in doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "GetItemResponseMessage")
+        {
+            if code(m) != "NoError" {
+                if code(m) == "ErrorItemNotFound" {
+                    continue;
+                }
+                bail!("GetItem: {}", code(m));
+            }
+            let Some(i) = local(m, "Items").and_then(|n| n.children().find(|c| c.is_element())) else {
+                continue;
+            };
+            let addrs = |name: &str| -> Vec<Addr> {
+                local(i, name)
+                    .map(|n| {
+                        n.children()
+                            .filter(|c| c.tag_name().name() == "Mailbox")
+                            .map(|b| {
+                                let e = text(b, "EmailAddress");
+                                Addr {
+                                    name: text(b, "Name"),
+                                    email: if e.contains('@') { e } else { String::new() },
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            v.push(Meta {
+                id: attr_id(i, "ItemId"),
+                subject: text(i, "Subject"),
+                sent: text(i, "DateTimeSent"),
+                from: addrs("From"),
+                sender: addrs("Sender"),
+                reply_to: addrs("ReplyTo"),
+                to: addrs("ToRecipients"),
+                cc: addrs("CcRecipients"),
+                message_id: text(i, "InternetMessageId"),
+                in_reply_to: text(i, "InReplyTo"),
+                references: text(i, "References"),
+                headers: local(i, "ExtendedProperty")
+                    .map(|e| text(e, "Value"))
+                    .unwrap_or_default(),
+            });
+        }
+        Ok(v)
+    }
+
+    fn results(x: &str, op: Op) -> Result<Vec<std::result::Result<String, String>>> {
+        let doc = Document::parse(x)?;
+        check(&doc)?;
+        let tag = format!("{op:?}ResponseMessage");
+        Ok(doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == tag)
+            .map(|m| match code(m).as_str() {
+                "NoError" => Ok(m
+                    .descendants()
+                    .find(|n| matches!(n.tag_name().name(), "ItemId" | "FolderId"))
+                    .and_then(|n| n.attribute("Id"))
+                    .unwrap_or("")
+                    .to_string()),
+                c => Err(c.to_string()),
+            })
+            .collect())
+    }
+
+    fn all(x: &str, op: Op, want: usize) -> Result<Vec<String>> {
+        let r = Self::results(x, op)?;
+        if r.len() != want {
+            bail!("{op:?}: expected {want} responses, got {}", r.len())
+        }
+        r.into_iter()
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|c| anyhow!("{op:?}: {c}"))
+    }
+
+    pub fn set_flag(&mut self, _g: &Grant, ids: &[String], flag: Flag, on: bool) -> Result<()> {
+        let up = match flag {
+            Flag::Seen => format!(
+                r#"<t:SetItemField><t:FieldURI FieldURI="message:IsRead"/><t:Message><t:IsRead>{on}</t:IsRead></t:Message></t:SetItemField>"#
+            ),
+            Flag::Flagged => format!(
+                r#"<t:SetItemField><t:FieldURI FieldURI="item:Flag"/><t:Message><t:Flag><t:FlagStatus>{}</t:FlagStatus></t:Flag></t:Message></t:SetItemField>"#,
+                if on { "Flagged" } else { "NotFlagged" }
+            ),
+            Flag::Answered => {
+                let u = r#"<t:ExtendedFieldURI PropertyTag="0x1081" PropertyType="Integer"/>"#;
+                if on {
+                    format!(
+                        "<t:SetItemField>{u}<t:Message><t:ExtendedProperty>{u}<t:Value>102</t:Value></t:ExtendedProperty></t:Message></t:SetItemField>"
+                    )
+                } else {
+                    format!("<t:DeleteItemField>{u}</t:DeleteItemField>")
+                }
+            }
+        };
+        for ch in ids.chunks(100) {
+            let l: String = ch
+                .iter()
+                .map(|i| {
+                    format!(
+                        r#"<t:ItemChange><t:ItemId Id="{}"/><t:Updates>{up}</t:Updates></t:ItemChange>"#,
+                        esc(i)
+                    )
+                })
+                .collect();
+            let x = self.call(Op::UpdateItem, r#" MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite" SuppressReadReceipts="true""#, &format!("<m:ItemChanges>{l}</m:ItemChanges>"))?;
+            Self::all(&x, Op::UpdateItem, ch.len())?;
+        }
+        Ok(())
+    }
+
+    pub fn transfer(
+        &mut self,
+        _src: &Grant,
+        _dst: &Grant,
+        ids: &[String],
+        to: &str,
+        mv: bool,
+    ) -> Result<Vec<String>> {
+        let op = if mv { Op::MoveItem } else { Op::CopyItem };
+        let mut v = Vec::new();
+        for ch in ids.chunks(100) {
+            let l: String = ch
+                .iter()
+                .map(|i| format!(r#"<t:ItemId Id="{}"/>"#, esc(i)))
+                .collect();
+            let x = self.call(
+                op,
+                "",
+                &format!(
+                    r#"<m:ToFolderId><t:FolderId Id="{}"/></m:ToFolderId><m:ItemIds>{l}</m:ItemIds>"#,
+                    esc(to)
+                ),
+            )?;
+            v.extend(Self::all(&x, op, ch.len())?);
+        }
+        Ok(v)
+    }
+
+    pub fn delete(&mut self, _g: &Grant, ids: &[String]) -> Result<()> {
+        for ch in ids.chunks(100) {
+            let l: String = ch
+                .iter()
+                .map(|i| format!(r#"<t:ItemId Id="{}"/>"#, esc(i)))
+                .collect();
+            let x = self.call(Op::DeleteItem, r#" DeleteType="SoftDelete" SendMeetingCancellations="SendToNone" AffectedTaskOccurrences="SpecifiedOccurrenceOnly" SuppressReadReceipts="true""#, &format!("<m:ItemIds>{l}</m:ItemIds>"))?;
+            Self::all(&x, Op::DeleteItem, ch.len())?;
+        }
+        Ok(())
+    }
+
+    pub fn save(&mut self, _g: &Grant, folder: &str, mime: &[u8], seen: bool) -> Result<String> {
+        use base64::Engine;
+        let b = base64::engine::general_purpose::STANDARD.encode(mime);
+        let x = self.call(Op::CreateItem, r#" MessageDisposition="SaveOnly""#, &format!(r#"<m:SavedItemFolderId><t:FolderId Id="{}"/></m:SavedItemFolderId><m:Items><t:Message><t:MimeContent CharacterSet="UTF-8">{b}</t:MimeContent><t:ExtendedProperty><t:ExtendedFieldURI PropertyTag="0x0E07" PropertyType="Integer"/><t:Value>{}</t:Value></t:ExtendedProperty></t:Message></m:Items>"#, esc(folder), seen as u8))?;
+        Ok(Self::all(&x, Op::CreateItem, 1)?.remove(0))
+    }
+
+    pub fn create_folder(&mut self, _g: &Grant, parent: Option<&str>, name: &str) -> Result<()> {
+        let p = parent.map_or(
+            r#"<t:DistinguishedFolderId Id="msgfolderroot"/>"#.to_string(),
+            |i| format!(r#"<t:FolderId Id="{}"/>"#, esc(i)),
+        );
+        let x = self.call(Op::CreateFolder, "", &format!("<m:ParentFolderId>{p}</m:ParentFolderId><m:Folders><t:Folder><t:FolderClass>IPF.Note</t:FolderClass><t:DisplayName>{}</t:DisplayName></t:Folder></m:Folders>", esc(name)))?;
+        Self::all(&x, Op::CreateFolder, 1).map(|_| ())
+    }
+
+    pub fn mime(&mut self, id: &str, out: &mut impl Write) -> Result<()> {
+        let raw = self.call_raw(Op::GetItem, "", &format!(r#"<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:IncludeMimeContent>true</t:IncludeMimeContent></m:ItemShape><m:ItemIds><t:ItemId Id="{}"/></m:ItemIds>"#, esc(id)))?;
+        match mime_range(&raw) {
+            Some(r) => decode_base64(&raw[r], out),
+            None => {
+                let x = sanitize(&String::from_utf8_lossy(&raw));
+                let doc = Document::parse(&x)?;
+                check(&doc)?;
+                let c = doc
+                    .descendants()
+                    .find(|n| n.tag_name().name() == "ResponseCode")
+                    .and_then(|n| n.text())
+                    .unwrap_or("no MimeContent");
+                bail!("GetItem: {c}")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sanitize_drops_invalid_refs() {
+        assert_eq!(sanitize("a&#x1F;b&#xA;c&amp;&#65;"), "ab&#xA;c&amp;&#65;");
+        assert_eq!(sanitize("ğ&#ğüşiöç"), "ğ&amp;#ğüşiöç");
+    }
+    #[test]
+    fn mime_stream() {
+        use base64::Engine;
+        for len in [0usize, 1, 2, 3, 49151, 49152, 49153, 200_000] {
+            let d: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+            let mut b = base64::engine::general_purpose::STANDARD.encode(&d);
+            if len > 10 {
+                b.insert_str(5, "\r\n")
+            }
+            let x = format!(
+                r#"<m:R ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><t:MimeContent CharacterSet="UTF-8">{b}</t:MimeContent></m:R>"#
+            );
+            let mut o = Vec::new();
+            decode_base64(&x.as_bytes()[mime_range(x.as_bytes()).unwrap()], &mut o).unwrap();
+            assert_eq!(o, d);
+        }
+        assert!(mime_range(br#"<m:R ResponseClass="Error"><t:MimeContent>QQ==</t:MimeContent>"#).is_none());
+        assert!(mime_range(br#"<m:R ResponseClass="Success"><t:MimeContent>QUFB"#).is_none());
+        assert!(mime_range(br#"<m:R ResponseClass="Success"><t:MimeContent/>"#).is_none());
+        assert!(decode_base64(b"QUF", &mut Vec::new()).is_err());
+    }
+    #[test]
+    fn ntlm_is_compiled_in() {
+        assert!(curl::Version::get().feature_ntlm());
+    }
+    #[test]
+    fn grant() {
+        assert!(Grant::check("", "INBOX").is_err());
+        assert!(Grant::check(" ", "").is_err());
+        assert!(Grant::check("a,b", "a/b").is_err());
+        assert!(Grant::check("a, b", "b").is_ok());
+        assert!(Grant::check("*", "INBOX").is_ok());
+    }
+    #[test]
+    fn no_send_or_hard_delete() {
+        let src = include_str!("ews.rs").split("#[cfg(test)]").next().unwrap();
+        for w in [
+            "SendItem",
+            "SendOnly",
+            "SendAndSaveCopy",
+            "HardDelete",
+            "MarkAllItemsAsRead",
+            "EmptyFolder",
+            "DeleteFolder",
+        ] {
+            assert!(!src.contains(w), "{w}");
+        }
+    }
+}

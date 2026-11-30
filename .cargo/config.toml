@@ -1,0 +1,4 @@
+# curl 8.22 only builds NTLM with these defines; the "ntlm" feature of curl-sys is not enough.
+[env]
+CFLAGS_x86_64_unknown_linux_gnu = "-DCURL_ENABLE_NTLM -DHAVE_DES_ECB_ENCRYPT"
+CFLAGS_aarch64_unknown_linux_gnu = "-DCURL_ENABLE_NTLM -DHAVE_DES_ECB_ENCRYPT"

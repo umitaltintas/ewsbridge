@@ -1,0 +1,41 @@
+# Design
+
+```
+mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
+                                    |
+                                    +-- SQLite (UIDs, flags, envelopes) + body cache
+```
+
+| File | Role |
+|---|---|
+| `src/imap.rs` | IMAP sessions, one thread each |
+| `src/ews.rs` | EWS client and write grants |
+| `src/store.rs` | SQLite store, folder sync, UID assignment |
+| `src/proto.rs` | IMAP text formats |
+| `src/cache.rs` | Size-bounded body cache |
+
+## Rules the code must keep
+
+1. **Writes need a `Grant`**, created only by checking the allowlist.
+2. **No send and no hard delete.** A test rejects those EWS operations in `ews.rs`.
+3. **Never resend a write.** libcurl silently retries requests on dropped connections,
+   which duplicated messages. Write bodies therefore cannot be rewound.
+4. **Report what happened, not what the request returned.** After a write the folder is
+   synced and the desired state checked. Unreachable server: close the connection, because
+   clients treat `NO` as permanent.
+5. **UIDs never change.** Assignment is serialized, transactions start with
+   `BEGIN IMMEDIATE`, and moved messages get ascending UIDs.
+6. **One 401 stops everything** until the user intervenes.
+7. **No message content or credentials in logs.**
+
+## Known limits
+
+- A `COPY` whose response is lost cannot be verified; a client retry may duplicate it.
+  So may an `APPEND` if the network stays down or the message has no Message-ID.
+- NTLM rests on MD4, DES-era primitives and HMAC-MD5. It is required for interoperability
+  and is only sent over verified TLS.
+- Any local process that knows the local password can read the mailbox, and can write to
+  allowlisted folders. There is no defense against malware running as the same user.
+- A response is held in memory while downloading, so peak memory follows the largest message.
+- `\Deleted` is local until `EXPUNGE`, and unread/flag changes made elsewhere are noticed
+  on `NOOP` or every 30 seconds in `IDLE`.

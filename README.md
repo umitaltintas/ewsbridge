@@ -1,0 +1,87 @@
+# ewsbridge
+
+A small local IMAP server in front of an **on-premises Microsoft Exchange** mailbox.
+It speaks Exchange Web Services (EWS) with NTLM on one side and IMAP on the other, so
+IMAP-only mail clients can read and organize mail when the server does not offer IMAP.
+
+> **Status: experimental.** Tested by one person, against one Exchange server, with one
+> mail client (Mailspring), on Linux x86-64. Back up what you cannot afford to lose, and
+> start read-only.
+
+## Why
+
+- **Headers without bodies.** Envelopes are fetched in batches of 100 without
+  downloading messages or attachments.
+- **Incremental and persistent.** UIDs, flags and envelopes live in SQLite;
+  `SyncFolderItems` transfers only changes.
+- **Read-only by default.** Writes work only in folders you allowlist. Moves need both
+  ends allowed.
+- **Cautious writes.** Deletes are recoverable, there is no code to send mail or delete
+  permanently, and a lost response is checked against the server before success or
+  failure is reported.
+- **Your Exchange password stays in the keyring.** Mail clients get a separate local
+  password, and one rejected login (401) stops all further attempts so a typo does not
+  lock your account.
+
+## What it does not do
+
+- No sending (SMTP), calendars, contacts or address book.
+- No Exchange Online. It supports NTLM only, and
+  [Microsoft is retiring EWS there](https://learn.microsoft.com/en-us/exchange/clients-and-mobile-in-exchange-online/deprecation-of-ews-exchange-online).
+  EWS in Exchange Server is not affected.
+- No `BODYSTRUCTURE`, MIME part fetches, folder rename/delete, or most `SEARCH` keys.
+  Clients that need these will not work yet.
+
+[DavMail](https://davmail.sourceforge.net/) is mature and covers far more. Evolution
+with `evolution-ews` and Thunderbird can talk to Exchange directly. Try those first.
+
+## Before you use it
+
+Make sure you are allowed to. Your organization may restrict third-party clients or
+keeping mail on this machine: ewsbridge stores envelopes, headers and recently opened
+messages **unencrypted** in `~/.local/share/ewsbridge` (mode 0700).
+
+## Install
+
+Requires Rust 1.89+, a C compiler, OpenSSL headers and `secret-tool`
+(Fedora: `openssl-devel libsecret`; Debian/Ubuntu: `libssl-dev libsecret-tools pkg-config`).
+
+```sh
+git clone https://github.com/umitaltintas/ewsbridge
+cd ewsbridge
+cargo build --release --locked
+install -Dm755 target/release/ewsbridge ~/.local/bin/ewsbridge
+```
+
+Build from a checkout: `cargo install --git` ignores `.cargo/config.toml` and produces a
+binary without NTLM.
+
+## Set up
+
+```sh
+ewsbridge set-password   # Exchange password, prompted, stored in the keyring
+ewsbridge init           # creates the local IMAP password
+install -Dm644 contrib/ewsbridge.service ~/.config/systemd/user/ewsbridge.service
+$EDITOR ~/.config/systemd/user/ewsbridge.service
+systemctl --user daemon-reload
+systemctl --user enable --now ewsbridge
+```
+
+In the mail client: IMAP server `127.0.0.1`, port `2143`, no encryption (loopback only),
+any user name, and the password from `ewsbridge show-token`.
+
+See [docs/configuration.md](docs/configuration.md) for settings, allowing writes, and
+troubleshooting, and [docs/design.md](docs/design.md) for how it works and its known risks.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Please report vulnerabilities privately, as
+described in [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Unless you state
+otherwise, contributions you submit are dual licensed as above, without additional terms.
+
+Not affiliated with or endorsed by Microsoft. Microsoft and Exchange are trademarks of
+the Microsoft group of companies.

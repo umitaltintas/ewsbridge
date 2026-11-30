@@ -1,0 +1,26 @@
+name: Bug report
+description: Something does not work, including mail client compatibility
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. **Remove names, addresses, host names, subjects and tokens.**
+        Report vulnerabilities privately instead (see SECURITY.md).
+  - type: textarea
+    id: what
+    attributes: {label: What happened, and what did you expect?}
+    validations: {required: true}
+  - type: input
+    id: versions
+    attributes: {label: "ewsbridge, OS, mail client and Exchange versions"}
+    validations: {required: true}
+  - type: textarea
+    id: log
+    attributes: {label: Redacted log, render: text}
+  - type: checkboxes
+    id: redacted
+    attributes:
+      label: Privacy
+      options:
+        - {label: I removed private data from this report, required: true}
