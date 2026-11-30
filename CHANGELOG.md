@@ -12,3 +12,6 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - Verification of write outcomes after network failures.
 - Keyring storage, a separate local password, and login lockout protection.
 - Size-bounded body cache.
+- Optional SMTP submission with recipient checks and duplicate protection.
+- `BODYSTRUCTURE`, MIME part fetches, and IMAP `SEARCH` including server-side body search.
+- Non-ASCII folder creation.

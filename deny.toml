@@ -6,6 +6,7 @@ yanked = "deny"
 
 [licenses]
 allow = ["MIT", "Apache-2.0", "Zlib"]
+exceptions = [{ allow = ["Unicode-3.0"], crate = "unicode-ident" }]
 
 [bans]
 multiple-versions = "warn"

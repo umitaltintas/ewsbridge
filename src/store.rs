@@ -47,6 +47,8 @@ fn order(up: &mut [Change], last: &[String]) {
 
 impl Store {
     pub fn open(p: &Path) -> Result<Self> {
+        static OPEN: Mutex<()> = Mutex::new(());
+        let _g = OPEN.lock().unwrap_or_else(|e| e.into_inner());
         let db = Connection::open(p)?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.execute_batch("PRAGMA journal_mode=WAL;
@@ -54,11 +56,45 @@ impl Store {
                 state TEXT NOT NULL DEFAULT '', uidnext INTEGER NOT NULL DEFAULT 1, validity INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS msg(folder INTEGER, uid INTEGER, item TEXT, received TEXT, size INTEGER,
                 read INTEGER, flagged INTEGER, answered INTEGER, envelope TEXT, headers TEXT, PRIMARY KEY(folder, uid)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS outbox(key TEXT PRIMARY KEY, state TEXT NOT NULL, time INTEGER NOT NULL);
             CREATE UNIQUE INDEX IF NOT EXISTS msg_item ON msg(folder, item);")?;
         if db.prepare("SELECT deleted FROM msg LIMIT 0").is_err() {
             db.execute_batch("ALTER TABLE msg ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")?
         }
         Ok(Self { db })
+    }
+
+    pub fn sent_folder(&self) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT n,id FROM folder WHERE path IS NOT NULL AND role='\\Sent'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn outbox(&self, key: &str) -> Result<Option<String>> {
+        let old = i64::from(unix_secs()) - 86400;
+        self.db.execute("DELETE FROM outbox WHERE time < ?", [old])?;
+        Ok(self
+            .db
+            .query_row("SELECT state FROM outbox WHERE key=?", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_outbox(&self, key: &str, state: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO outbox(key,state,time) VALUES(?,?,?)",
+            params![key, state, unix_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_outbox(&self, key: &str) -> Result<()> {
+        self.db.execute("DELETE FROM outbox WHERE key=?", [key])?;
+        Ok(())
     }
 
     pub fn set_folders(&mut self, fs: &[Folder]) -> Result<()> {
@@ -325,6 +361,25 @@ mod tests {
                 _ => "",
             })
             .collect()
+    }
+    #[test]
+    fn concurrent_first_open() {
+        for round in 0..20 {
+            let d = std::env::temp_dir().join(format!("ewsbridge-open-{}-{round}", std::process::id()));
+            std::fs::create_dir(&d).unwrap();
+            let p = d.join("t.db");
+            let t: Vec<_> = (0..8)
+                .map(|_| {
+                    let p = p.clone();
+                    std::thread::spawn(move || Store::open(&p).map(|_| ()))
+                })
+                .collect();
+            let r: Vec<_> = t.into_iter().map(|t| t.join().unwrap()).collect();
+            std::fs::remove_dir_all(&d).unwrap();
+            for x in r {
+                x.unwrap()
+            }
+        }
     }
     #[test]
     fn concurrent_writers() {

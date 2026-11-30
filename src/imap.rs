@@ -1,11 +1,13 @@
 use crate::{
     App, cache,
     ews::{Ews, Flag, Grant},
-    proto,
+    mime, proto,
+    search::{Field, Key},
     store::{Row, Store, lock},
 };
 use anyhow::{Result, anyhow, bail};
 use std::{
+    collections::{HashMap, HashSet},
     fs::File,
     io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
     net::{TcpListener, TcpStream},
@@ -110,6 +112,23 @@ fn session(app: Arc<App>, s: TcpStream) -> Result<()> {
     Ok(())
 }
 
+fn numbered(base: &str) -> Option<&str> {
+    let s = base
+        .strip_prefix("BODY.PEEK[")
+        .or_else(|| base.strip_prefix("BODY["))?
+        .strip_suffix(']')?;
+    s.starts_with(|c: char| c.is_ascii_digit()).then_some(s)
+}
+
+fn needs_tree(a: &str) -> bool {
+    let base = a.split('<').next().unwrap_or(a);
+    matches!(base, "BODY" | "BODYSTRUCTURE") || numbered(base).is_some()
+}
+
+fn sets_seen(a: &str) -> bool {
+    (a.starts_with("BODY[") && !a.starts_with("BODY[HEADER")) || a == "RFC822" || a == "RFC822.TEXT"
+}
+
 fn upper_list(s: &str) -> Vec<String> {
     let s = s.trim();
     let s = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')).unwrap_or(s);
@@ -123,9 +142,120 @@ fn upper_list(s: &str) -> Vec<String> {
                 "RFC822.SIZE".into(),
                 "ENVELOPE".into(),
             ],
+            "FULL" => vec![
+                "FLAGS".into(),
+                "INTERNALDATE".into(),
+                "RFC822.SIZE".into(),
+                "ENVELOPE".into(),
+                "BODY".into(),
+            ],
             u => vec![u.to_string()],
         })
         .collect()
+}
+
+#[derive(Default)]
+struct Decoded {
+    m: crate::ews::Meta,
+    raw: String,
+}
+
+impl Decoded {
+    fn new(h: &str) -> Self {
+        Decoded {
+            m: mime::meta(h.as_bytes()),
+            raw: h.to_string(),
+        }
+    }
+    fn header(&self, name: &str) -> Option<String> {
+        let h = proto::fields(&self.raw, &[name.to_string()], false);
+        let v: Vec<&str> = h
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                if l.starts_with([' ', '\t']) {
+                    l
+                } else {
+                    l.split_once(':').map_or("", |x| x.1)
+                }
+            })
+            .map(str::trim)
+            .collect();
+        (!v.is_empty()).then(|| v.join(" "))
+    }
+}
+
+struct Cx<'a> {
+    i: usize,
+    r: &'a Row,
+    d: &'a Decoded,
+    bodies: &'a HashMap<String, HashSet<String>>,
+    picked: &'a HashMap<(String, bool), HashSet<usize>>,
+}
+
+impl Cx<'_> {
+    fn text(&self, f: &Field, t: &str) -> bool {
+        let list = |a: &[crate::ews::Addr]| {
+            a.iter()
+                .map(|x| format!("{} <{}>", x.name, x.email))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let m = &self.d.m;
+        let v = match f {
+            Field::Subject => m.subject.clone(),
+            Field::From => list(&m.from),
+            Field::To => list(&m.to),
+            Field::Cc => list(&m.cc),
+            Field::Bcc => self.d.header("bcc").unwrap_or_default(),
+            Field::Header(h) if h.eq_ignore_ascii_case("subject") => m.subject.clone(),
+            Field::Header(h) => match self.d.header(h) {
+                Some(v) => v,
+                None => return false,
+            },
+        };
+        v.to_lowercase().contains(t)
+    }
+
+    fn hit(&self, k: &Key) -> bool {
+        match k {
+            Key::All => true,
+            Key::Never => false,
+            Key::Flag(f, on) => self.r.flags.contains(f) == *on,
+            Key::Uid(s) => self
+                .picked
+                .get(&(s.clone(), true))
+                .is_some_and(|p| p.contains(&self.i)),
+            Key::Seq(s) => self
+                .picked
+                .get(&(s.clone(), false))
+                .is_some_and(|p| p.contains(&self.i)),
+            Key::Date(o, sent, d) => {
+                let x = if *sent { &self.d.m.sent } else { &self.r.received };
+                match x.get(..10) {
+                    Some(x) => {
+                        let c = x.cmp(d.as_str());
+                        c == *o || (*o == std::cmp::Ordering::Greater && c.is_eq())
+                    }
+                    None => false,
+                }
+            }
+            Key::Size(o, n) => self.r.size.cmp(n) == *o,
+            Key::Text(f, t) => self.text(f, t),
+            Key::Body(t) => self.bodies.get(t).is_some_and(|b| b.contains(&self.r.item)),
+            Key::FullText(t) => {
+                let l = t.to_lowercase();
+                self.bodies.get(t).is_some_and(|b| b.contains(&self.r.item))
+                    || [Field::Subject, Field::From, Field::To, Field::Cc]
+                        .iter()
+                        .any(|f| self.text(f, &l))
+                    || self.d.raw.to_lowercase().contains(&l)
+            }
+            Key::Not(a) => !self.hit(a),
+            Key::Or(a, b) => self.hit(a) || self.hit(b),
+            Key::And(v) => v.iter().all(|k| self.hit(k)),
+        }
+    }
 }
 
 impl Sess {
@@ -198,13 +328,7 @@ impl Sess {
             }
             "LOGIN" => {
                 let t = proto::tokens(arg);
-                let ok = t.len() == 2
-                    && t[1].len() == self.app.token.len()
-                    && t[1]
-                        .bytes()
-                        .zip(self.app.token.bytes())
-                        .fold(0, |a, (x, y)| a | (x ^ y))
-                        == 0;
+                let ok = t.len() == 2 && self.app.token_ok(&t[1]);
                 if !ok {
                     std::thread::sleep(Duration::from_secs(1));
                     bail!("[AUTHENTICATIONFAILED] wrong local password")
@@ -585,12 +709,12 @@ impl Sess {
 
     fn create(&mut self, arg: &str) -> Result<String> {
         let name = proto::tokens(arg).into_iter().next().unwrap_or_default();
-        if !name.is_ascii() || name.contains('&') || name.is_empty() {
-            bail!("only ASCII folder names are supported")
-        }
+        let name = proto::from_utf7(&name)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| anyhow!("invalid folder name"))?;
         let g = Grant::check(&self.app.write, &name)?;
         let (parent, leaf) = match name.rsplit_once('/') {
-            Some((p, l)) => (Some(self.find(p)?.1), l),
+            Some((p, l)) => (Some(self.find(&proto::utf7(p))?.1), l),
             None => (None, name.as_str()),
         };
         self.ews.create_folder(&g, parent.as_deref(), leaf)?;
@@ -673,31 +797,49 @@ impl Sess {
     }
 
     fn search(&mut self, arg: &str, uid: bool) -> Result<String> {
-        let mut hits = self.pick("1:*", uid)?;
-        let t = proto::tokens(arg);
-        let mut i = 0;
-        while i < t.len() {
-            let rows = &self.sel.as_ref().unwrap().rows;
-            match t[i].to_ascii_uppercase().as_str() {
-                "ALL" | "UNDELETED" => {}
-                "CHARSET" => i += 1,
-                "SEEN" => hits.retain(|k| rows[*k].flags.contains("\\Seen")),
-                "UNSEEN" => hits.retain(|k| !rows[*k].flags.contains("\\Seen")),
-                "FLAGGED" => hits.retain(|k| rows[*k].flags.contains("\\Flagged")),
-                "UID" => {
-                    i += 1;
-                    let p = self.pick(t.get(i).map(String::as_str).unwrap_or(""), true)?;
-                    hits.retain(|k| p.binary_search(k).is_ok())
-                }
-                x if x.starts_with(|c: char| c.is_ascii_digit()) => {
-                    let p = self.pick(x, false)?;
-                    hits.retain(|k| p.binary_search(k).is_ok())
-                }
-                x => bail!("SEARCH {x} is not supported"),
-            }
-            i += 1;
+        let key = Key::parse(arg)?;
+        let (n, id, rows) = {
+            let s = self.sel.as_ref().ok_or_else(|| anyhow!("no folder selected"))?;
+            (s.n, s.id.clone(), s.rows.clone())
+        };
+        let mut texts = Vec::new();
+        let mut sets = Vec::new();
+        key.walk(&mut |k| match k {
+            Key::Body(t) | Key::FullText(t) if !texts.contains(t) => texts.push(t.clone()),
+            Key::Uid(s) => sets.push((s.clone(), true)),
+            Key::Seq(s) => sets.push((s.clone(), false)),
+            _ => {}
+        });
+        let mut bodies = HashMap::new();
+        for t in texts {
+            let ids: HashSet<String> = self.ews.find_body(&id, &t)?.into_iter().collect();
+            bodies.insert(t, ids);
         }
-        let rows = &self.sel.as_ref().unwrap().rows;
+        let mut picked = HashMap::new();
+        for (s, u) in sets {
+            let p: HashSet<usize> = self.pick(&s, u)?.into_iter().collect();
+            picked.insert((s, u), p);
+        }
+        let metas = if key.needs_headers() {
+            self.st.metas(&mut self.ews, n, &rows)?
+        } else {
+            Default::default()
+        };
+        let none = Decoded::default();
+        let mut hits = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            let d = metas.get(&r.uid).map(|c| Decoded::new(&c.headers));
+            let cx = Cx {
+                i,
+                r,
+                d: d.as_ref().unwrap_or(&none),
+                bodies: &bodies,
+                picked: &picked,
+            };
+            if cx.hit(&key) {
+                hits.push(i)
+            }
+        }
         let o: String = hits
             .iter()
             .map(|k| format!(" {}", if uid { rows[*k].uid } else { *k as u32 + 1 }))
@@ -761,15 +903,29 @@ impl Sess {
                     | "BODY[TEXT]"
                     | "BODY.PEEK[TEXT]"
             ) || base.starts_with("BODY[HEADER.FIELDS")
-                || base.starts_with("BODY.PEEK[HEADER.FIELDS");
+                || base.starts_with("BODY.PEEK[HEADER.FIELDS")
+                || matches!(base, "BODY" | "BODYSTRUCTURE")
+                || numbered(base).is_some();
             if !ok {
                 bail!("FETCH {a} is not supported")
             }
         }
-        let meta = attrs.iter().any(|a| a == "ENVELOPE" || a.contains("HEADER"));
+        let meta = attrs
+            .iter()
+            .any(|a| a == "ENVELOPE" || (a.contains("HEADER") && !needs_tree(a)));
         let full = attrs
             .iter()
-            .any(|a| a.contains("[]") || a.contains("TEXT") || a == "RFC822");
+            .any(|a| a.contains("[]") || a.contains("TEXT") || a == "RFC822" || needs_tree(a));
+        let tree = attrs.iter().any(|a| needs_tree(a));
+        let mark: Vec<u32> = match &self.sel {
+            Some(s) if uid && !s.ro && attrs.iter().any(|a| sets_seen(a)) => self
+                .pick(set, uid)?
+                .into_iter()
+                .filter(|i| !s.rows[*i].flags.contains("\\Seen"))
+                .map(|i| s.rows[i].uid)
+                .collect(),
+            _ => Vec::new(),
+        };
         let idx = self.pick(set, uid)?;
         let (n, val) = self.sel.as_ref().map(|s| (s.n, s.validity)).unwrap();
         for ch in idx.rchunks(100) {
@@ -793,6 +949,15 @@ impl Sess {
                     Some(f) => f.metadata()?.len(),
                     None => 0,
                 };
+                let parsed = match &mut body {
+                    Some(f) if tree => {
+                        let mut b = Vec::new();
+                        f.read_to_end(&mut b)?;
+                        let p = mime::Part::parse(&b);
+                        Some((b, p))
+                    }
+                    _ => None,
+                };
                 let mut o: Vec<u8> = format!("* {} FETCH (", i + 1).into();
                 for (k, a) in attrs.iter().enumerate() {
                     if k > 0 {
@@ -808,6 +973,10 @@ impl Sess {
                             o.extend(format!("RFC822.SIZE {}", if full { blen } else { r.size }).bytes())
                         }
                         "ENVELOPE" => o.extend(format!("ENVELOPE {}", m.unwrap().envelope).bytes()),
+                        "BODY" | "BODYSTRUCTURE" => {
+                            let (b, p) = parsed.as_ref().unwrap();
+                            o.extend(format!("{a} {}", p.structure(b, a == "BODYSTRUCTURE")).bytes())
+                        }
                         _ => {
                             let (base, part) = a.split_once('<').map_or((a.as_str(), None), |(b, p)| {
                                 (b, p.trim_end_matches('>').split_once('.'))
@@ -824,7 +993,16 @@ impl Sess {
                                 }
                                 continue;
                             }
-                            let data: Vec<u8> = if base.contains("HEADER.FIELDS") {
+                            let data: Vec<u8> = if let Some(spec) = numbered(base) {
+                                let (b, p) = parsed.as_ref().unwrap();
+                                match p.section(b, spec) {
+                                    Some(d) => d.to_vec(),
+                                    None => {
+                                        o.extend(format!("{name} NIL").bytes());
+                                        continue;
+                                    }
+                                }
+                            } else if base.contains("HEADER.FIELDS") {
                                 let l = base
                                     .split_once('(')
                                     .and_then(|x| x.1.split_once(')'))
@@ -868,6 +1046,12 @@ impl Sess {
                 self.w.write_all(&o)?;
             }
             self.w.flush()?;
+        }
+        if !mark.is_empty() {
+            let u: Vec<String> = mark.iter().map(u32::to_string).collect();
+            if let Err(e) = self.store(&format!("{} +FLAGS.SILENT (\\Seen)", u.join(","))) {
+                eprintln!("marking as read failed: {e:#}")
+            }
         }
         Ok("OK".into())
     }

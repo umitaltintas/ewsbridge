@@ -11,13 +11,16 @@ mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
 | `src/imap.rs` | IMAP sessions, one thread each |
 | `src/ews.rs` | EWS client and write grants |
 | `src/store.rs` | SQLite store, folder sync, UID assignment |
+| `src/smtp.rs` | SMTP submission, outbox, outcome checks |
+| `src/mime.rs` | MIME structure, parts, outgoing recipients |
+| `src/search.rs` | SEARCH parser |
 | `src/proto.rs` | IMAP text formats |
 | `src/cache.rs` | Size-bounded body cache |
 
 ## Rules the code must keep
 
 1. **Writes need a `Grant`**, created only by checking the allowlist.
-2. **No send and no hard delete.** A test rejects those EWS operations in `ews.rs`.
+2. **One send path, no hard delete.** Sending needs a `SendGrant`. A test checks `ews.rs`.
 3. **Never resend a write.** libcurl silently retries requests on dropped connections,
    which duplicated messages. Write bodies therefore cannot be rewound.
 4. **Report what happened, not what the request returned.** After a write the folder is
@@ -26,12 +29,18 @@ mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
 5. **UIDs never change.** Assignment is serialized, transactions start with
    `BEGIN IMMEDIATE`, and moved messages get ascending UIDs.
 6. **One 401 stops everything** until the user intervenes.
-7. **No message content or credentials in logs.**
+7. **Recipients must match.** Exchange delivers to the header recipients, SMTP to the envelope.
+   A message goes out only if both are the same set; envelope-only recipients become Bcc.
+8. **No message content or credentials in logs.**
 
 ## Known limits
 
 - A `COPY` whose response is lost cannot be verified; a client retry may duplicate it.
   So may an `APPEND` if the network stays down or the message has no Message-ID.
+- A send whose response is lost, and which left no sent copy, is reported as unknown. Sending
+  it again may duplicate it. The outbox remembers messages for a day.
+- `BODY` and `TEXT` searches match what the Exchange server's own search matches.
+- `Resent-*` messages and non-ASCII addresses are refused.
 - NTLM rests on MD4, DES-era primitives and HMAC-MD5. It is required for interoperability
   and is only sent over verified TLS.
 - Any local process that knows the local password can read the mailbox, and can write to

@@ -16,7 +16,11 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 cargo deny check
+cargo build --release --locked && python3 tests/mock/run.py target/release/ewsbridge
 ```
+
+The mock suite runs the real binary against a fake Exchange server, including sending. It
+needs no account and sends no mail.
 
 New behavior needs a test. A bug fix needs a test that fails without it. Read
 "Rules the code must keep" in [docs/design.md](docs/design.md) before changing writes.

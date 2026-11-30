@@ -8,6 +8,7 @@ All settings are environment variables.
 | `EWSBRIDGE_USER` | required | Login, usually `DOMAIN\user`. |
 | `EWSBRIDGE_LISTEN` | `127.0.0.1:2143` | Must be a loopback address. |
 | `EWSBRIDGE_WRITE` | none | Comma-separated writable folders; `*` allows all. |
+| `EWSBRIDGE_SMTP` | off | Loopback address for the SMTP server, e.g. `127.0.0.1:2025`. Enables sending. |
 | `EWSBRIDGE_DATA` | `~/.local/share/ewsbridge` | Database and cache. One process per directory. |
 | `EWSBRIDGE_CACHE_MB` | `200` | Body cache limit, least recently used first out. |
 
@@ -23,6 +24,19 @@ contains a comma can only be allowed with `*`.
 3. Add `INBOX`.
 
 Keep the sent folder read-only if your client replaces the server's sent copy.
+
+## Sending
+
+The SMTP server takes the same local password (AUTH PLAIN or LOGIN, no TLS, loopback only).
+Exchange stores the sent copy. Replies a client may show:
+
+| Code | Meaning |
+|---|---|
+| 250 | Sent, or this exact message was already sent within a day |
+| 451 | Server unreachable before anything was transmitted; safe to retry |
+| 550 | Refused locally, e.g. To/Cc list someone the message is not addressed to. Usually open or link tracking, which sends each recipient a separate copy. |
+| 554 rejected | Exchange refused it; nothing was sent |
+| 554 outcome unknown | The response was lost and no sent copy was found. **Check with the recipient or the sent folder before sending again.** |
 
 ## Data on disk
 

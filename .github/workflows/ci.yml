@@ -28,6 +28,10 @@ jobs:
         with: {persist-credentials: false}
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: mock server tests
+        timeout-minutes: 10
+        run: python3 tests/mock/run.py target/release/ewsbridge
   lint:
     name: lint
     runs-on: ubuntu-24.04

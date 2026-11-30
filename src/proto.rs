@@ -58,7 +58,7 @@ struct Date<'a> {
     zone: String,
 }
 
-const MONTHS: [&str; 12] = [
+pub const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
@@ -275,6 +275,9 @@ pub fn tokens(s: &str) -> Vec<String> {
             match c {
                 '\\' => {
                     if let Some(n) = it.next() {
+                        if depth > 0 {
+                            cur.push('\\')
+                        }
                         cur.push(n)
                     }
                 }
@@ -319,6 +322,47 @@ pub fn tokens(s: &str) -> Vec<String> {
     v
 }
 
+pub fn fingerprint(id: &str, rcpt: &[String], mime: &[u8]) -> String {
+    let mut r: Vec<String> = rcpt.iter().map(|x| x.to_ascii_lowercase()).collect();
+    r.sort();
+    let h = mime.iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    });
+    format!("{id} {} {h:016x} {}", mime.len(), r.join(","))
+}
+
+pub fn from_utf7(s: &str) -> Option<String> {
+    let mut o = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        o.push_str(&rest[..i]);
+        let end = rest[i..].find('-')? + i;
+        let x = &rest[i + 1..end];
+        if x.is_empty() {
+            o.push('&')
+        } else {
+            let mut b = x.replace(',', "/");
+            while !b.len().is_multiple_of(4) {
+                b.push('=')
+            }
+            let d = base64::engine::GeneralPurpose::new(
+                &base64::alphabet::STANDARD,
+                base64::engine::general_purpose::PAD.with_decode_allow_trailing_bits(true),
+            )
+            .decode(b)
+            .ok()?;
+            if d.len() % 2 != 0 {
+                return None;
+            }
+            let u: Vec<u16> = d.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            o.push_str(&String::from_utf16(&u).ok()?)
+        }
+        rest = &rest[end + 1..];
+    }
+    o.push_str(rest);
+    (s.is_ascii() && !o.chars().any(char::is_control)).then_some(o)
+}
+
 pub fn message_id(m: &[u8]) -> Option<String> {
     let end = m.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(m.len());
     let h = String::from_utf8_lossy(&m[..end])
@@ -336,6 +380,20 @@ pub fn message_id(m: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn utf7_round_trip() {
+        for x in ["INBOX", "a & b", "Ünï", "日本/語", "😀", "&"] {
+            assert_eq!(from_utf7(&utf7(x)).unwrap(), x);
+        }
+        for bad in ["&AV8", "&!!-", "&AA-", "é"] {
+            assert!(from_utf7(bad).is_none(), "{bad}");
+        }
+    }
+    #[test]
+    fn nested_quotes() {
+        assert_eq!(tokens(r#"(SUBJECT "a \"b\" c)")"#), [r#"(SUBJECT "a \"b\" c)")"#]);
+        assert_eq!(tokens(r#"SUBJECT "a \"b\" c)""#), ["SUBJECT", r#"a "b" c)"#]);
+    }
     #[test]
     fn dates() {
         for (iso, rfc, int) in [

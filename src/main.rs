@@ -1,7 +1,10 @@
 mod cache;
 mod ews;
 mod imap;
+mod mime;
 mod proto;
+mod search;
+mod smtp;
 mod store;
 use anyhow::{Context, Result, bail};
 use std::{
@@ -28,6 +31,7 @@ Environment:
   EWSBRIDGE_USER      Exchange login, e.g. DOMAIN\\user (required)
   EWSBRIDGE_LISTEN    Loopback listen address [127.0.0.1:2143]
   EWSBRIDGE_WRITE     Comma-separated writable folders, * for all [none]
+  EWSBRIDGE_SMTP      Loopback address for sending mail [off]
   EWSBRIDGE_DATA      Data directory [~/.local/share/ewsbridge]
   EWSBRIDGE_CACHE_MB  Body cache limit [200]
 ";
@@ -40,6 +44,7 @@ pub struct App {
     pub data: PathBuf,
     pub write: String,
     pub cache_limit: u64,
+    pub smtp: Option<String>,
 }
 
 impl App {
@@ -50,6 +55,10 @@ impl App {
             password: self.password.clone(),
             lock_file: self.data.join("login-blocked"),
         })
+    }
+    pub fn token_ok(&self, x: &str) -> bool {
+        let t = self.token.as_bytes();
+        x.len() == t.len() && x.bytes().zip(t).fold(0, |a, (x, y)| a | (x ^ y)) == 0
     }
     pub fn store(&self) -> Result<store::Store> {
         store::Store::open(&self.data.join("ewsbridge.db"))
@@ -78,14 +87,18 @@ fn set_password() -> Result<()> {
     Ok(())
 }
 
+pub fn random_hex() -> Result<String> {
+    let mut b = [0u8; 24];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
 fn init() -> Result<()> {
     if lookup("imap")?.is_some() {
         println!("A local IMAP password already exists; see `ewsbridge show-token`.");
         return Ok(());
     }
-    let mut b = [0u8; 24];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    let token: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    let token = random_hex()?;
     let label = "--label=ewsbridge: local IMAP password";
     let mut c = secret_tool(&["store", label, "service", "ewsbridge", "account", "imap"])
         .stdin(Stdio::piped())
@@ -125,6 +138,7 @@ fn load() -> Result<Arc<App>> {
         token: lookup("imap")?.context("no local password in the keyring; run `ewsbridge init`")?,
         write: std::env::var("EWSBRIDGE_WRITE").unwrap_or_default(),
         cache_limit: u64::from(cache_mb) << 20,
+        smtp: std::env::var("EWSBRIDGE_SMTP").ok().filter(|s| !s.is_empty()),
         data,
     };
     cache::prune(&app.data.join("cache"), app.cache_limit)?;
@@ -189,6 +203,11 @@ fn main() -> Result<()> {
                 sync(&app)?;
             } else {
                 let addr = std::env::var("EWSBRIDGE_LISTEN").unwrap_or_else(|_| "127.0.0.1:2143".into());
+                if let Some(a) = app.smtp.clone() {
+                    let (l, app) = (smtp::bind(&a)?, app.clone());
+                    eprintln!("SMTP {a} (sending enabled)");
+                    std::thread::spawn(move || smtp::serve(app, l));
+                }
                 imap::serve(app, &addr)?;
             }
         }

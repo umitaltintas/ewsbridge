@@ -2,7 +2,8 @@
 
 A small local IMAP server in front of an **on-premises Microsoft Exchange** mailbox.
 It speaks Exchange Web Services (EWS) with NTLM on one side and IMAP on the other, so
-IMAP-only mail clients can read and organize mail when the server does not offer IMAP.
+ordinary mail clients can read, search, organize and optionally send mail when the server
+does not offer IMAP and SMTP.
 
 > **Status: experimental.** Tested by one person, against one Exchange server, with one
 > mail client (Mailspring), on Linux x86-64. Back up what you cannot afford to lose, and
@@ -16,21 +17,23 @@ IMAP-only mail clients can read and organize mail when the server does not offer
   `SyncFolderItems` transfers only changes.
 - **Read-only by default.** Writes work only in folders you allowlist. Moves need both
   ends allowed.
-- **Cautious writes.** Deletes are recoverable, there is no code to send mail or delete
-  permanently, and a lost response is checked against the server before success or
-  failure is reported.
+- **Cautious writes.** Deletes are recoverable, there is no code to delete permanently,
+  and a lost response is checked against the server before success or failure is reported.
+- **Cautious sending.** Off by default. Never resends on its own, and refuses messages
+  that Exchange would deliver to anyone other than the envelope recipients.
 - **Your Exchange password stays in the keyring.** Mail clients get a separate local
   password, and one rejected login (401) stops all further attempts so a typo does not
   lock your account.
 
 ## What it does not do
 
-- No sending (SMTP), calendars, contacts or address book.
+- No calendars, contacts or address book.
 - No Exchange Online. It supports NTLM only, and
   [Microsoft is retiring EWS there](https://learn.microsoft.com/en-us/exchange/clients-and-mobile-in-exchange-online/deprecation-of-ews-exchange-online).
   EWS in Exchange Server is not affected.
-- No `BODYSTRUCTURE`, MIME part fetches, folder rename/delete, or most `SEARCH` keys.
-  Clients that need these will not work yet.
+- No folder rename or delete, custom keywords, shared mailboxes or POP3.
+- `BODYSTRUCTURE` is computed from the full message, so clients that request it for whole
+  folders download those messages.
 
 [DavMail](https://davmail.sourceforge.net/) is mature and covers far more. Evolution
 with `evolution-ews` and Thunderbird can talk to Exchange directly. Try those first.
@@ -68,7 +71,9 @@ systemctl --user enable --now ewsbridge
 ```
 
 In the mail client: IMAP server `127.0.0.1`, port `2143`, no encryption (loopback only),
-any user name, and the password from `ewsbridge show-token`.
+any user name, and the password from `ewsbridge show-token`. To send as well, set
+`EWSBRIDGE_SMTP=127.0.0.1:2025` and use that as the SMTP server with the same password.
+Turn off open and link tracking in the client.
 
 See [docs/configuration.md](docs/configuration.md) for settings, allowing writes, and
 troubleshooting, and [docs/design.md](docs/design.md) for how it works and its known risks.

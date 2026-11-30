@@ -16,6 +16,7 @@ enum Op {
     GetFolder,
     SyncFolderItems,
     GetItem,
+    FindItem,
     UpdateItem,
     MoveItem,
     CopyItem,
@@ -28,13 +29,29 @@ impl Op {
     fn writes(self) -> bool {
         !matches!(
             self,
-            Op::FindFolder | Op::GetFolder | Op::SyncFolderItems | Op::GetItem
+            Op::FindFolder | Op::GetFolder | Op::SyncFolderItems | Op::GetItem | Op::FindItem
         )
     }
 }
 
 pub fn is_net(e: &anyhow::Error) -> bool {
     e.downcast_ref::<curl::Error>().is_some()
+}
+
+pub struct SendGrant(());
+impl SendGrant {
+    pub fn check(enabled: bool) -> Result<SendGrant> {
+        if !enabled {
+            bail!("sending is disabled")
+        }
+        Ok(SendGrant(()))
+    }
+}
+
+pub enum SendError {
+    NotSent(anyhow::Error),
+    Rejected(anyhow::Error),
+    Unknown(anyhow::Error),
 }
 
 pub struct Grant(());
@@ -618,6 +635,85 @@ impl Ews {
         Ok(Self::all(&x, Op::CreateItem, 1)?.remove(0))
     }
 
+    pub fn send(&mut self, _g: &SendGrant, mime: &[u8]) -> std::result::Result<(), SendError> {
+        use base64::Engine;
+        if self.cfg.lock_file.exists() {
+            return Err(SendError::Rejected(anyhow!("login is blocked")));
+        }
+        let b = base64::engine::general_purpose::STANDARD.encode(mime);
+        let body = format!(
+            r#"<m:SavedItemFolderId><t:DistinguishedFolderId Id="sentitems"/></m:SavedItemFolderId><m:Items><t:Message><t:MimeContent CharacterSet="UTF-8">{b}</t:MimeContent></t:Message></m:Items>"#
+        );
+        let x = match self.call(Op::CreateItem, r#" MessageDisposition="SendAndSaveCopy""#, &body) {
+            Ok(x) => x,
+            Err(e) => {
+                let early = e.downcast_ref::<curl::Error>().is_some_and(|c| {
+                    c.is_couldnt_resolve_host() || c.is_couldnt_connect() || c.is_ssl_connect_error()
+                });
+                return Err(if early {
+                    SendError::NotSent(e)
+                } else if self.cfg.lock_file.exists() {
+                    SendError::Rejected(e)
+                } else {
+                    SendError::Unknown(e)
+                });
+            }
+        };
+        let doc = Document::parse(&x).map_err(|e| SendError::Unknown(e.into()))?;
+        if let Err(e) = check(&doc) {
+            return Err(SendError::Rejected(e));
+        }
+        match Self::results(&x, Op::CreateItem)
+            .map_err(SendError::Unknown)?
+            .as_slice()
+        {
+            [Ok(_)] => Ok(()),
+            [Err(c)] if c.contains("Timeout") || c.contains("Internal") => {
+                Err(SendError::Unknown(anyhow!("{c}")))
+            }
+            [Err(c)] => Err(SendError::Rejected(anyhow!("{c}"))),
+            _ => Err(SendError::Unknown(anyhow!("unexpected response"))),
+        }
+    }
+
+    pub fn find_body(&mut self, folder: &str, text: &str) -> Result<Vec<String>> {
+        let (mut out, mut offset) = (Vec::new(), 0);
+        loop {
+            let x = self.call(
+                Op::FindItem,
+                r#" Traversal="Shallow""#,
+                &format!(
+                    r#"<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape><m:IndexedPageItemView MaxEntriesReturned="1000" Offset="{offset}" BasePoint="Beginning"/><m:Restriction><t:Contains ContainmentMode="Substring" ContainmentComparison="IgnoreCase"><t:FieldURI FieldURI="item:Body"/><t:Constant Value="{}"/></t:Contains></m:Restriction><m:ParentFolderIds><t:FolderId Id="{}"/></m:ParentFolderIds>"#,
+                    esc(text),
+                    esc(folder)
+                ),
+            )?;
+            let doc = Document::parse(&x)?;
+            check(&doc)?;
+            let m = doc
+                .descendants()
+                .find(|n| n.tag_name().name() == "FindItemResponseMessage")
+                .ok_or_else(|| anyhow!("empty FindItem response"))?;
+            if code(m) != "NoError" {
+                bail!("FindItem: {}", code(m))
+            }
+            let before = out.len();
+            out.extend(
+                m.descendants()
+                    .filter(|n| n.tag_name().name() == "ItemId")
+                    .filter_map(|n| n.attribute("Id").map(String::from)),
+            );
+            let root = local(m, "RootFolder").ok_or_else(|| anyhow!("no RootFolder"))?;
+            if root.attribute("IncludesLastItemInRange") != Some("false") {
+                return Ok(out);
+            }
+            if out.len() == before {
+                bail!("FindItem makes no progress")
+            }
+            offset = out.len();
+        }
+    }
+
     pub fn create_folder(&mut self, _g: &Grant, parent: Option<&str>, name: &str) -> Result<()> {
         let p = parent.map_or(
             r#"<t:DistinguishedFolderId Id="msgfolderroot"/>"#.to_string(),
@@ -688,12 +784,12 @@ mod tests {
         assert!(Grant::check("*", "INBOX").is_ok());
     }
     #[test]
-    fn no_send_or_hard_delete() {
+    fn one_send_path_and_no_hard_delete() {
         let src = include_str!("ews.rs").split("#[cfg(test)]").next().unwrap();
+        assert_eq!(src.matches("SendAndSaveCopy").count(), 1);
         for w in [
             "SendItem",
             "SendOnly",
-            "SendAndSaveCopy",
             "HardDelete",
             "MarkAllItemsAsRead",
             "EmptyFolder",
@@ -701,5 +797,15 @@ mod tests {
         ] {
             assert!(!src.contains(w), "{w}");
         }
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+    #[test]
+    fn sending_is_opt_in() {
+        assert!(SendGrant::check(false).is_err());
+        assert!(SendGrant::check(true).is_ok());
     }
 }
