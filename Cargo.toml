@@ -19,7 +19,7 @@ base64 = "0.22"
 curl = { version = "0.4", features = ["ntlm", "static-curl"] }
 libc = "0.2"
 mail-parser = { version = "0.11.9", default-features = false }
-roxmltree = "0.20"
+roxmltree = "0.21"
 toml = { version = "1.2.1", default-features = false, features = ["parse", "serde", "std"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 
