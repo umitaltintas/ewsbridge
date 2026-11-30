@@ -1,3 +1,4 @@
+use crate::log;
 use crate::{
     App,
     ews::{self, Appointment, esc},
@@ -102,7 +103,7 @@ pub fn serve(app: Arc<App>, l: TcpListener) {
         }
         std::thread::spawn(move || {
             if let Err(e) = session(&app, s) {
-                eprintln!("caldav session: {e:#}")
+                log::warn("caldav", format_args!("session: {e:#}"))
             }
             ACTIVE.fetch_sub(1, Ordering::SeqCst);
         });
@@ -121,7 +122,7 @@ fn session(app: &App, s: TcpStream) -> Result<()> {
         Some(Ok(q)) => {
             let reply = route(app, &q, &local.to_string()).unwrap_or_else(|e| {
                 let code = if ews::is_net(&e) { 503 } else { 502 };
-                eprintln!("caldav {}: {e:#}", q.method);
+                log::warn("caldav", format_args!("{} {e:#}", q.method));
                 Reply::new(code).with("Retry-After", "60")
             });
             (q.method == "HEAD", reply)
@@ -571,6 +572,15 @@ fn with_data(out: &mut String, cal: &str, a: &Appointment, want: &Props) {
     let mut p = event_props(&a.change_key);
     p.push((CAL, "calendar-data", esc(&ics::event(a))));
     response(out, &event_href(cal, &a.id), &p, want);
+}
+
+#[cfg(fuzzing)]
+pub fn fuzz(s: &str) {
+    target(s);
+    if let Ok(d) = Document::parse(s) {
+        let _ = range(&d);
+        wanted(&d);
+    }
 }
 
 #[cfg(test)]

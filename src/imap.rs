@@ -1,3 +1,4 @@
+use crate::log;
 use crate::{
     App, cache,
     ews::{Ews, Flag, Grant},
@@ -61,7 +62,7 @@ fn watch(app: Arc<App>, folder: String) -> Watch {
                 break;
             }
             if let Err(e) = r {
-                eprintln!("notifications: {e:#}");
+                log::warn("imap", format_args!("notifications: {e:#}"));
             }
             failures = if t.elapsed() > POLL { 0 } else { failures + 1 };
             for _ in 0..(5u32 << failures) {
@@ -100,12 +101,15 @@ pub fn serve(app: Arc<App>, addr: &str) -> Result<()> {
     if !l.local_addr()?.ip().is_loopback() {
         bail!("refusing to listen on a non-loopback address")
     }
-    eprintln!("IMAP {addr} (writable folders: {:?})", app.write);
+    log::warn(
+        "imap",
+        format_args!("IMAP {addr} ({} writable folders)", app.write.len()),
+    );
     for s in l.incoming() {
         let (app, s) = (app.clone(), s?);
         std::thread::spawn(move || {
             if let Err(e) = session(app, s) {
-                eprintln!("session: {e:#}")
+                log::warn("imap", format_args!("session: {e:#}"))
             }
         });
     }
@@ -139,7 +143,10 @@ fn session(app: Arc<App>, s: TcpStream) -> Result<()> {
         }
         // Never log message content or credentials; only command names and FETCH attributes.
         if name.ends_with("FETCH") {
-            eprintln!("{} {:?}", rest.chars().take(220).collect::<String>(), t.elapsed())
+            log::info(
+                "imap",
+                format_args!("{} {:?}", rest.chars().take(220).collect::<String>(), t.elapsed()),
+            )
         }
         match r {
             Ok(s) => {
@@ -148,13 +155,13 @@ fn session(app: Arc<App>, s: TcpStream) -> Result<()> {
             Err(e) if e.downcast_ref::<std::io::Error>().is_some() => return Err(e),
             Err(e) if crate::ews::is_net(&e) => {
                 // Clients treat NO as permanent; dropping the connection tells them to retry later.
-                eprintln!("{name}: network: {e:#}");
+                log::warn("imap", format_args!("{name}: network: {e:#}"));
                 x.line("* BYE server unreachable")?;
                 x.w.flush()?;
                 break;
             }
             Err(e) => {
-                eprintln!("{name}: {e:#}");
+                log::warn("imap", format_args!("{name}: {e:#}"));
                 let m: String = format!("{e:#}")
                     .chars()
                     .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' })
@@ -422,7 +429,7 @@ impl Sess {
             "SUBSCRIBE" | "UNSUBSCRIBE" => Ok("OK".into()),
             "NOOP" | "CHECK" => match self.refresh() {
                 Err(e) if !crate::ews::is_net(&e) && e.downcast_ref::<std::io::Error>().is_none() => {
-                    eprintln!("NOOP: {e:#}");
+                    log::warn("imap", format_args!("NOOP: {e:#}"));
                     Ok("OK".into())
                 }
                 r => r.map(|_| "OK".into()),
@@ -707,14 +714,17 @@ impl Sess {
         match (res, seen) {
             (Ok(()), s) => {
                 if let Err(e) = s {
-                    eprintln!("write succeeded, refresh failed: {e:#}")
+                    log::warn("imap", format_args!("write succeeded, refresh failed: {e:#}"))
                 }
                 Ok("OK".into())
             }
             (Err(_), Err(s)) => Err(s),
             (Err(e), Ok(())) => {
                 if self.sel.as_ref().is_some_and(|s| done(&s.rows)) {
-                    eprintln!("request failed but the desired state exists: {e:#}");
+                    log::warn(
+                        "imap",
+                        format_args!("request failed but the desired state exists: {e:#}"),
+                    );
                     return Ok("OK".into());
                 }
                 if crate::ews::is_net(&e) {
@@ -754,7 +764,10 @@ impl Sess {
             if let Some(b) = self.st.intent(&k)?
                 && let Some(d) = self.copied(dn, b, &wanted)?
             {
-                eprintln!("COPY was already completed by an earlier attempt");
+                log::info(
+                    "imap",
+                    format_args!("COPY was already completed by an earlier attempt"),
+                );
                 self.st.clear_intent(&k);
                 return Ok(format!("OK [COPYUID {dval} {} {}] done", join(&uids), join(&d)));
             }
@@ -766,7 +779,10 @@ impl Sess {
         if let (Some(k), Err(e)) = (&key, &new)
             && crate::ews::is_net(e)
         {
-            eprintln!("COPY response lost, looking in the destination: {e:#}");
+            log::warn(
+                "imap",
+                format_args!("COPY response lost, looking in the destination: {e:#}"),
+            );
             let mut found = None;
             for wait in [0, 1, 3] {
                 std::thread::sleep(Duration::from_secs(wait));
@@ -803,7 +819,10 @@ impl Sess {
                     );
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("transfer succeeded, destination sync failed: {e:#}"),
+                Err(e) => log::warn(
+                    "imap",
+                    format_args!("transfer succeeded, destination sync failed: {e:#}"),
+                ),
             }
         }
         drop(l);
@@ -871,7 +890,10 @@ impl Sess {
         if let Some(b) = self.st.intent(&key)?
             && let Some(u) = self.copied(n, b, &want)?
         {
-            eprintln!("APPEND was already completed by an earlier attempt");
+            log::info(
+                "imap",
+                format_args!("APPEND was already completed by an earlier attempt"),
+            );
             self.st.clear_intent(&key);
             return Ok(format!("OK [APPENDUID {val} {}] done", join(&u)));
         }
@@ -880,7 +902,10 @@ impl Sess {
         let item = match self.ews.save(&g, &id, &m, seen) {
             Ok(i) => i,
             Err(e) if crate::ews::is_net(&e) => {
-                eprintln!("APPEND response lost, searching by Message-ID: {e:#}");
+                log::warn(
+                    "imap",
+                    format_args!("APPEND response lost, searching by Message-ID: {e:#}"),
+                );
                 let mut found = None;
                 for wait in [0, 1, 3] {
                     std::thread::sleep(Duration::from_secs(wait));
@@ -903,7 +928,7 @@ impl Sess {
         };
         self.st.clear_intent(&key);
         if let Err(e) = self.st.sync(&mut self.ews, n, &id, |_| Ok(())) {
-            eprintln!("append succeeded, sync failed: {e:#}")
+            log::warn("imap", format_args!("append succeeded, sync failed: {e:#}"))
         }
         Ok(match self.st.uid_of(n, &item) {
             Ok(Some(u)) => format!("OK [APPENDUID {val} {u}] done"),
@@ -956,7 +981,10 @@ impl Sess {
             }
             r => {
                 if let Err(e) = r {
-                    eprintln!("request failed but the desired state exists: {e:#}")
+                    log::warn(
+                        "imap",
+                        format_args!("request failed but the desired state exists: {e:#}"),
+                    )
                 }
                 Ok("OK".into())
             }
@@ -1087,7 +1115,7 @@ impl Sess {
                         if crate::ews::is_net(&e) {
                             break Err(e);
                         }
-                        eprintln!("idle: {e:#}")
+                        log::warn("imap", format_args!("idle: {e:#}"))
                     }
                 }
                 Err(e) => break Err(e.into()),
@@ -1190,7 +1218,7 @@ impl Sess {
         let f = File::open(&tmp)?; // stays readable even if pruning deletes the file
         std::fs::rename(&tmp, &p)?;
         if let Err(e) = cache::prune(&self.app.data.join("cache"), self.app.cache_limit) {
-            eprintln!("cache: {e}")
+            log::warn("imap", format_args!("cleanup: {e}"))
         }
         Ok(f)
     }
@@ -1382,7 +1410,7 @@ impl Sess {
         if !mark.is_empty() {
             let u: Vec<String> = mark.iter().map(u32::to_string).collect();
             if let Err(e) = self.store(&format!("{} +FLAGS.SILENT (\\Seen)", u.join(","))) {
-                eprintln!("marking as read failed: {e:#}")
+                log::warn("imap", format_args!("marking as read failed: {e:#}"))
             }
         }
         Ok("OK".into())

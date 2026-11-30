@@ -17,6 +17,7 @@ mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
 | `src/proto.rs` | IMAP text formats |
 | `src/config.rs`, `src/doctor.rs` | Settings and setup checks |
 | `src/dav.rs`, `src/ics.rs` | Read-only CalDAV server, iCalendar output |
+| `src/log.rs` | Log lines |
 | `src/cache.rs` | Size-bounded body cache |
 
 ## Rules the code must keep

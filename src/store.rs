@@ -1,4 +1,5 @@
 use crate::ews::{Change, Ews, Folder, Meta};
+use crate::log;
 use crate::proto;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -121,7 +122,7 @@ impl Store {
 
     pub fn clear_intent(&self, key: &str) {
         if let Err(e) = self.db.execute("DELETE FROM intent WHERE key=?", [key]) {
-            eprintln!("intent: {e}")
+            log::warn("store", format_args!("intent: {e}"))
         }
     }
 
@@ -230,7 +231,10 @@ impl Store {
         loop {
             let (s, mut c, last) = match ews.sync(id, &state) {
                 Err(e) if !full && format!("{e:#}").contains("ErrorInvalidSyncStateData") => {
-                    eprintln!("sync state is no longer valid, listing the folder again");
+                    log::warn(
+                        "store",
+                        format_args!("sync state is no longer valid, listing the folder again"),
+                    );
                     (state, full) = (String::new(), true);
                     all.clear();
                     continue;

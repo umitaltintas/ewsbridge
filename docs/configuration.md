@@ -64,6 +64,7 @@ folder names, and makes at most one login attempt.
   delete `login-blocked` in the data directory, and restart.
 - **password changed**: run `ewsbridge set-password` and restart; it is read at startup.
 - **`is not supported`**: the client needs a missing feature. Please open an issue with that
-  log line. Logs contain command names, FETCH attributes and errors, no message content.
+  log line. Log lines have the form `level=warn area=imap msg="..."`, and contain command
+  names, FETCH attributes and errors. Words with an `@` are redacted.
 - **no NTLM in this libcurl**: build from a checkout (see the README). Only x86-64 and
   aarch64 glibc targets are configured.
