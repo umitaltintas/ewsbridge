@@ -22,7 +22,8 @@ mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
 
 ## Rules the code must keep
 
-1. **Writes need a `Grant`**, created only by checking the allowlist.
+1. **Writes need a `Grant`**, created only by checking the allowlist. `move_from` grants
+   moving out of a folder and nothing else.
 2. **One send path, no hard delete.** Sending needs a `SendGrant`. A test checks `ews.rs`.
 3. **Never resend a write.** libcurl silently retries requests on dropped connections,
    which duplicated messages. Write bodies therefore cannot be rewound.

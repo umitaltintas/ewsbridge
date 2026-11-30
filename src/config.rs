@@ -9,13 +9,15 @@ pub struct Config {
     pub smtp: Option<String>,
     pub caldav: Option<String>,
     pub merge_copies: bool,
+    pub move_from: Vec<String>,
     pub write: Vec<String>,
     pub data: PathBuf,
     pub cache_mb: u32,
 }
 
-const KEYS: [&str; 9] = [
+const KEYS: [&str; 10] = [
     "merge_copies",
+    "move_from",
     "url",
     "user",
     "listen",
@@ -100,18 +102,24 @@ fn build(t: &toml::Table, env: Env) -> Result<Config> {
     if !url.starts_with("https://") {
         bail!("url (EWSBRIDGE_URL) must use https")
     }
-    let write = match (var("write"), t.get("write")) {
-        (Some(v), _) => v
-            .split(',')
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect(),
-        (None, Some(v)) => v
-            .as_array()
-            .and_then(|a| a.iter().map(|x| x.as_str().map(String::from)).collect())
-            .context("write must be a list of folder names")?,
-        (None, None) => Vec::new(),
+    let list = |k: &str| -> Result<Vec<String>> {
+        Ok(match (var(k), t.get(k)) {
+            (Some(v), _) => v
+                .split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect(),
+            (None, Some(v)) => v
+                .as_array()
+                .and_then(|a| a.iter().map(|x| x.as_str().map(String::from)).collect())
+                .with_context(|| format!("{k} must be a list of folder names"))?,
+            (None, None) => Vec::new(),
+        })
     };
+    let (write, move_from) = (list("write")?, list("move_from")?);
+    if move_from.iter().any(|x| x == "*") {
+        bail!("move_from must name its folders")
+    }
     let merge_copies = match (var("merge_copies"), t.get("merge_copies")) {
         (Some(v), _) => match v.as_str() {
             "true" | "1" => Some(true),
@@ -142,6 +150,7 @@ fn build(t: &toml::Table, env: Env) -> Result<Config> {
         smtp: text("smtp")?,
         caldav: text("caldav")?,
         merge_copies,
+        move_from,
         write,
         data,
         cache_mb,
@@ -167,7 +176,7 @@ mod tests {
     fn defaults_are_safe() {
         let c = cfg(MIN, &[]).unwrap();
         assert_eq!(c.user, "D\\u");
-        assert!(!c.merge_copies);
+        assert!(!c.merge_copies && c.move_from.is_empty());
         assert!(c.write.is_empty() && c.smtp.is_none() && c.caldav.is_none());
         assert_eq!(
             (c.listen.as_str(), c.cache_mb, c.data),

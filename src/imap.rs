@@ -83,6 +83,7 @@ struct Sel {
     validity: u32,
     path: String,
     ro: bool,
+    examine: bool,
 }
 struct Sess {
     app: Arc<App>,
@@ -565,6 +566,7 @@ impl Sess {
         self.line("* 0 RECENT")?;
         self.line(&format!("* OK [UIDVALIDITY {validity}] v"))?;
         self.line(&format!("* OK [UIDNEXT {next}] n"))?;
+        let moves = self.app.move_from.contains(&path);
         self.sel = Some(Sel {
             n,
             id,
@@ -572,8 +574,9 @@ impl Sess {
             validity,
             path,
             ro,
+            examine,
         });
-        Ok(if ro {
+        Ok(if ro && (examine || !moves) {
             "OK [READ-ONLY] selected"
         } else {
             "OK [READ-WRITE] selected"
@@ -601,6 +604,33 @@ impl Sess {
             s.n,
             idx.into_iter().map(|i| s.rows[i].clone()).collect(),
         ))
+    }
+
+    fn movable_rows(&self, set: &str) -> Result<(Grant, i64, Vec<Row>)> {
+        let s = self.sel.as_ref().ok_or_else(|| anyhow!("no folder selected"))?;
+        if s.examine
+            || !self.app.move_from.contains(&s.path)
+            || Grant::check(&self.app.write, &s.path).is_ok()
+        {
+            return self.target(set);
+        }
+        let g = Grant::check(&self.app.move_from, &s.path)?;
+        let rows: Vec<Row> = self
+            .pick(set, true)?
+            .into_iter()
+            .map(|i| s.rows[i].clone())
+            .collect();
+        // Clients that tidy up after sending would otherwise move the only sent copy away.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64;
+        if rows
+            .iter()
+            .any(|r| crate::ics::parse_utc(&r.received).is_none_or(|t| now - t < 3600))
+        {
+            bail!("[NOPERM] messages from the last hour cannot be moved out of this folder")
+        }
+        Ok((g, s.n, rows))
     }
 
     fn store(&mut self, arg: &str) -> Result<String> {
@@ -740,7 +770,11 @@ impl Sess {
         if t.len() != 2 {
             bail!("incomplete command")
         }
-        let (g, n, rows) = self.target(&t[0])?;
+        let (g, n, rows) = if mv {
+            self.movable_rows(&t[0])?
+        } else {
+            self.target(&t[0])?
+        };
         let (dn, did, dval) = self.find(&t[1]).map_err(|e| anyhow!("[TRYCREATE] {e}"))?;
         let dg = Grant::check(&self.app.write, &self.path(dn)?)?;
         if dn == n && mv {

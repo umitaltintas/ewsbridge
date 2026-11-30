@@ -87,6 +87,7 @@ variables named after each setting, such as EWSBRIDGE_URL, take precedence:
   caldav     Loopback address for the read-only calendar [off]
   write      Writable folders, * for all [none]
   data       Data directory [~/.local/share/ewsbridge]
+  move_from  Folders messages may only be moved out of [none]
   merge_copies  Send per-recipient tracking copies from Mailspring as one message [false]
   cache_mb   Body cache limit [200]
 ";
@@ -102,6 +103,7 @@ pub struct App {
     pub smtp: Option<String>,
     pub caldav: Option<String>,
     pub merge_copies: bool,
+    pub move_from: Vec<String>,
 }
 
 impl App {
@@ -182,6 +184,7 @@ fn load() -> Result<(Arc<App>, String)> {
         smtp: c.smtp,
         caldav: c.caldav,
         merge_copies: c.merge_copies,
+        move_from: c.move_from,
         data: c.data,
     };
     cache::prune(&app.data.join("cache"), app.cache_limit)?;

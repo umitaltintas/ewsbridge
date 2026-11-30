@@ -18,6 +18,7 @@ smtp = "127.0.0.1:2025"
 | `listen` | `EWSBRIDGE_LISTEN` | `127.0.0.1:2143` | Must be a loopback address. |
 | `smtp` | `EWSBRIDGE_SMTP` | off | Loopback address for the SMTP server. Enables sending. |
 | `caldav` | `EWSBRIDGE_CALDAV` | off | Loopback address for the read-only [calendar](calendar.md). |
+| `move_from` | `EWSBRIDGE_MOVE_FROM` | none | Folders that messages may be moved out of, but not otherwise changed. Messages from the last hour stay. Meant for the sent folder. |
 | `merge_copies` | `EWSBRIDGE_MERGE_COPIES` | `false` | See [tracking](#open-and-link-tracking). |
 | `write` | `EWSBRIDGE_WRITE` | none | Writable folders; `*` allows all. The variable is comma-separated. |
 | `data` | `EWSBRIDGE_DATA` | `~/.local/share/ewsbridge` | Database and cache. One process per directory. |
@@ -36,7 +37,8 @@ for a folder whose name contains a comma.
    trash" in your client then affects real messages.
 3. Add `INBOX`.
 
-Keep the sent folder read-only if your client replaces the server's sent copy.
+Keep the sent folder read-only if your client replaces the server's sent copy. To move
+conversations that contain your own replies, list it in `move_from` instead.
 
 ## Sending
 

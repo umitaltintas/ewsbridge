@@ -260,6 +260,17 @@ class Exchange:
             f'<m:CopyItemResponseMessage {OK}<t:ItemId Id="{i}"/></m:CopyItemResponseMessage>' for i in new
         )
 
+    def MoveItem(self, body):
+        dst = re.search(r'<m:ToFolderId><t:FolderId Id="(.*?)"', body)[1]
+        ids = re.findall(r'<t:ItemId Id="(\w+)"', body)
+        new = [self.add(dst, self.items[i]["mime"]) for i in ids]
+        for i in ids:
+            self.items[i]["gone"] = True
+            self.log.append((self.items[i]["folder"], i))
+        return "".join(
+            f'<m:MoveItemResponseMessage {OK}<t:ItemId Id="{i}"/></m:MoveItemResponseMessage>' for i in new
+        )
+
     def append(self, body):
         mime = base64.b64decode(re.search(r"<t:MimeContent.*?>(.*?)</t:MimeContent>", body, re.S)[1])
         dst = re.search(r'<m:SavedItemFolderId><t:FolderId Id="(.*?)"', body)[1]
@@ -608,6 +619,43 @@ def merging(binary, tmp):
     b.start()
     check("merging survives a restart", copy(68, C) == 250 and not sent())
     check("addresses compare without case", copy(69, A.upper()) == 250 and sent() == [[A, B, C]], sent())
+    b.stop()
+    EX.reset()
+
+
+def move_only(binary, tmp):
+    print("# move-only folder")
+    EX.reset()
+    b = Bridge(binary, tmp, PORT, write="Trash")
+    b.stop()
+    b.env["EWSBRIDGE_MOVE_FROM"] = "Sent"
+    b.start()
+    ids = [EX.add("sentitems", mail(f"m{i}")) for i in range(3)]
+    EX.items[ids[2]]["date"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3000))
+    other = EX.add("inbox", mail("m9"))
+    c = b.imap()
+    c.select("Sent")
+    u = [x.decode() for x in c.uid("SEARCH", "ALL")[1][0].split()]
+    writes = [op for op in EX.calls if op not in ("GetFolder", "FindFolder", "SyncFolderItems", "GetItem")]
+    check("nothing was written yet", not writes, writes)
+    EX.calls.clear()
+    check("flags are refused", c.uid("STORE", u[0], "+FLAGS", "(\\Deleted)")[0] == "NO")
+    check("keywords are refused", c.uid("STORE", u[0], "+FLAGS", "(Word)")[0] == "NO")
+    check("expunge is refused", c.expunge()[0] == "NO" and c.uid("EXPUNGE", u[0])[0] == "NO")
+    check("copying is refused", c.uid("COPY", u[0], "Trash")[0] == "NO")
+    check("appending is refused", c.append("Sent", None, None, mail("m8"))[0] == "NO")
+    check("recent messages stay", c.uid("MOVE", u[2], "Trash")[0] == "NO")
+    check("also together with older ones", c.uid("MOVE", ",".join(u), "Trash")[0] == "NO")
+    check("the destination must be writable", c.uid("MOVE", u[0], "INBOX")[0] == "NO")
+    check("renaming and deleting are refused", c.rename("Sent", "x")[0] == "NO" and c.delete("Sent")[0] == "NO")
+    read_only = ("GetFolder", "FindFolder", "SyncFolderItems", "GetItem", "Subscribe")
+    check("none of these reached Exchange", all(x in read_only for x in EX.calls), EX.calls)
+    check("an older message can be moved", c.uid("MOVE", u[0], "Trash")[0] == "OK" and EX.items[ids[0]].get("gone"))
+    c.select("Sent", readonly=True)
+    check("but not after EXAMINE", c.uid("MOVE", u[1], "Trash")[0] == "NO" and not EX.items[ids[1]].get("gone"))
+    c.select("INBOX", readonly=True)
+    n = c.uid("SEARCH", "ALL")[1][0].split()[-1].decode()
+    check("other folders stay read-only", c.uid("MOVE", n, "Trash")[0] == "NO" and not EX.items[other].get("gone"))
     b.stop()
     EX.reset()
 
@@ -1193,6 +1241,7 @@ def main(binary):
             moves(b)
             calendar(b)
             merging(binary, tmp)
+            move_only(binary, tmp)
             disabled(binary, tmp)
             outage(binary, tmp)
             doctor(binary, tmp)
