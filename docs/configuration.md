@@ -72,6 +72,17 @@ being sent.
 Delete the data directory to start over; clients will then resync everything. The Exchange
 password and the local IMAP password are in the keyring under the service `ewsbridge`.
 
+## macOS
+
+Build with `OPENSSL_STATIC=1 cargo build --release` (needs Homebrew's `openssl@3` and
+`pkgconf`), copy the binary to `~/.local/bin`, and run `set-password`, `init` and `doctor` in
+a terminal. Passwords are kept in the login keychain. The items are created by `security`, so
+other programs of the same user can read them through it, as with `secret-tool` on Linux.
+
+To start ewsbridge at login, replace `USER` in `contrib/io.github.ewsbridge.plist`, copy it to
+`~/Library/LaunchAgents` and run
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.ewsbridge.plist`.
+
 ## Troubleshooting
 
 Run `ewsbridge doctor` first. It checks the configuration, keyring, network, TLS, NTLM and

@@ -46,7 +46,8 @@ does not offer IMAP and SMTP.
 | Calendar | Yes | Read-only |
 | Contacts, address book, POP3 | Yes | No |
 | Exchange Online, OAuth, Kerberos | Yes | No |
-| Windows and macOS | Yes | No |
+| Windows | Yes | No |
+| macOS | Yes | Experimental |
 | Maturity | Many years, many users | New, one tester |
 | Listing messages without downloading them | No (observed in 7.1.0) | Yes |
 | Read-only by default, per-folder write allowlist | Not documented | Yes |

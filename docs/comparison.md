@@ -23,7 +23,7 @@ and [FAQ](https://davmail.sourceforge.net/faq.html), except those marked †, wh
 | Microsoft Graph | Experimental | No |
 | Shared mailboxes, public folders | Yes | No |
 | Several users in one process | Yes | No |
-| Platforms | Windows, Linux, macOS, others with Java | Linux (glibc, x86-64; aarch64 built in CI) |
+| Platforms | Windows, Linux, macOS, others with Java | Linux (glibc, x86-64; aarch64 built in CI), macOS on Apple silicon (experimental) |
 | License | GPL-2.0 | MIT or Apache-2.0 |
 | Maturity | Many years, many users | New, one tester |
 

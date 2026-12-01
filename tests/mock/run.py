@@ -1314,6 +1314,12 @@ def main(binary):
         with open(f"{tmp}/bin/secret-tool", "w") as f:
             f.write(f'#!/bin/sh\n[ "$5" = imap ] && printf {TOKEN} || printf password\n')
         os.chmod(f"{tmp}/bin/secret-tool", 0o755)
+        with open(f"{tmp}/bin/security", "w") as f:
+            f.write(f'#!/bin/sh\n[ "$5" = imap ] && printf {TOKEN} | base64 || printf password | base64\n')
+        os.chmod(f"{tmp}/bin/security", 0o755)
+        with open(f"{tmp}/bin/osascript", "w") as f:
+            f.write(f'#!/bin/sh\nfor x; do :; done\ncase $x in *stopped*) u=critical;; *) u=normal;; esac\necho "$u ewsbridge $x" >> {tmp}/notes\n')
+        os.chmod(f"{tmp}/bin/osascript", 0o755)
         with open(f"{tmp}/bin/notify-send", "w") as f:
             f.write(f'#!/bin/sh\nshift 2\necho "$@" >> {tmp}/notes\n')
         os.chmod(f"{tmp}/bin/notify-send", 0o755)
