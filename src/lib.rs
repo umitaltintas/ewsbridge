@@ -8,6 +8,7 @@ mod imap;
 mod log;
 mod mime;
 mod proto;
+mod recovery;
 mod search;
 mod smtp;
 mod store;
@@ -87,6 +88,8 @@ variables named after each setting, such as EWSBRIDGE_URL, take precedence:
   caldav     Loopback address for the read-only calendar [off]
   write      Writable folders, * for all [none]
   data       Data directory [~/.local/share/ewsbridge]
+  move_from  Folders messages may only be moved out of [none]
+  merge_copies  Send per-recipient tracking copies from Mailspring as one message [false]
   cache_mb   Body cache limit [200]
 ";
 
@@ -100,6 +103,8 @@ pub struct App {
     pub cache_limit: u64,
     pub smtp: Option<String>,
     pub caldav: Option<String>,
+    pub merge_copies: bool,
+    pub move_from: Vec<String>,
 }
 
 impl App {
@@ -179,6 +184,8 @@ fn load() -> Result<(Arc<App>, String)> {
         cache_limit: u64::from(c.cache_mb) << 20,
         smtp: c.smtp,
         caldav: c.caldav,
+        merge_copies: c.merge_copies,
+        move_from: c.move_from,
         data: c.data,
     };
     cache::prune(&app.data.join("cache"), app.cache_limit)?;
@@ -257,6 +264,8 @@ pub fn run() -> Result<()> {
                     log::info("bridge", format_args!("CalDAV {a} (read-only)"));
                     std::thread::spawn(move || dav::serve(app, l));
                 }
+                let recovering = app.clone();
+                std::thread::spawn(move || recovery::serve(recovering));
                 imap::serve(app, &addr)?;
             }
         }

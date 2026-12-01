@@ -17,6 +17,9 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - Non-ASCII folder creation.
 - Read-only calendars over CalDAV.
 - `BODYSTRUCTURE` is stored, so it survives body cache eviction.
+- Optional `move_from` for folders that only allow moving messages out.
+- Optional `merge_copies` for messages with open or link tracking.
+- Cautious recovery after a rejected login, with desktop notifications.
 - Structured log lines without addresses or Message-IDs.
 - Streaming notifications in `IDLE`.
 - Categories as keywords, `\Draft` and `$Forwarded`.

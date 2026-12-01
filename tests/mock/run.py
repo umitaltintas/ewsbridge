@@ -260,6 +260,17 @@ class Exchange:
             f'<m:CopyItemResponseMessage {OK}<t:ItemId Id="{i}"/></m:CopyItemResponseMessage>' for i in new
         )
 
+    def MoveItem(self, body):
+        dst = re.search(r'<m:ToFolderId><t:FolderId Id="(.*?)"', body)[1]
+        ids = re.findall(r'<t:ItemId Id="(\w+)"', body)
+        new = [self.add(dst, self.items[i]["mime"]) for i in ids]
+        for i in ids:
+            self.items[i]["gone"] = True
+            self.log.append((self.items[i]["folder"], i))
+        return "".join(
+            f'<m:MoveItemResponseMessage {OK}<t:ItemId Id="{i}"/></m:MoveItemResponseMessage>' for i in new
+        )
+
     def append(self, body):
         mime = base64.b64decode(re.search(r"<t:MimeContent.*?>(.*?)</t:MimeContent>", body, re.S)[1])
         dst = re.search(r'<m:SavedItemFolderId><t:FolderId Id="(.*?)"', body)[1]
@@ -352,6 +363,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         kind = base64.b64decode(auth[5:])[8] if auth.startswith("NTLM ") else 0
         if kind == 3:
             EX.logins += 1
+        if EX.fault == "unchallenged":
+            return self.reply(401, headers=[("WWW-Authenticate", "NTLM")])
         if EX.fault == "401" and kind == 3:
             return self.reply(401, headers=[("WWW-Authenticate", "NTLM")])
         if kind == 3:
@@ -486,7 +499,7 @@ def sending(b):
     case("To and Cc", mail(2, cc=B), [A, B], 250, [[A, B]])
     case("Bcc from the envelope", mail(3), [A, B, C], 250, [[A, B, C]])
     case("Bcc header without envelope entry is dropped", mail(4, extra=f"Bcc: {C}\r\n"), [A], 250, [[A]])
-    case("per-recipient copies are refused", mail(5, to=f"{A}, {B}"), [A], 550, [])
+    case("per-recipient copies are refused", mail(5, to=f"{A}, {B}", extra="X-Mailer: Mailspring\r\nDate: x\r\n"), [A], 550, [])
     case("Resent headers are refused", mail(6, extra=f"Resent-To: {C}\r\n"), [A], 550, [])
     case("group syntax", mail(7, to="undisclosed-recipients:;"), [A], 250, [[A]])
     case("same message is not sent twice", mail(1), [A], 250, [])
@@ -563,6 +576,191 @@ def outage(binary, tmp):
     check("401 is never retried", all(c in (451, 554) for c in codes) and not EX.calls, (codes, EX.calls))
     check("login stays blocked", os.path.exists(f"{with_login_rejected.data}/login-blocked"))
     with_login_rejected.stop()
+
+
+def login_recovery(binary, tmp):
+    print("# login recovery")
+    notes = f"{tmp}/notes"
+
+    def said():
+        return open(notes).read() if os.path.exists(notes) else ""
+
+    def until(f, seconds=10):
+        end = time.time() + seconds
+        while time.time() < end and not f():
+            time.sleep(0.05)
+        return f()
+
+    def fresh(retry):
+        open(notes, "w").close()
+        EX.fault = None
+        b = Bridge(binary, tmp, PORT, write="INBOX")
+        b.stop()
+        b.env["EWSBRIDGE_TEST_LOGIN_RETRY"] = retry
+        b.start()
+        return b, f"{b.data}/login-blocked"
+
+    def reject(b):
+        EX.fault, EX.logins = "401", 0
+        EX.calls.clear()
+        b.send(mail(900), [A])
+
+    b, block = fresh("3,3")
+    b.imap().logout()
+    reject(b)
+    first = EX.logins
+    th = [threading.Thread(target=b.send, args=(mail(901 + i), [A])) for i in range(5)]
+    [t.start() for t in th]
+    [t.join() for t in th]
+    check("one rejection, and clients cannot add another", first == 1 and EX.logins == 1, EX.logins)
+    check("pause is notified", until(lambda: "normal ewsbridge Exchange rejected" in said()), said())
+    check("second attempt", until(lambda: EX.logins == 2), EX.logins)
+    check("still blocked", os.path.exists(block) and not EX.calls, EX.calls)
+    EX.fault = None
+    check("last attempt unblocks", until(lambda: not os.path.exists(block)) and EX.logins == 3, EX.logins)
+    check("recovery sends a single read", EX.calls == ["GetFolder"], EX.calls)
+    check("and is notified", until(lambda: "no longer blocked" in said()), said())
+    EX.delivered.clear()
+    check("sending works again", b.send(mail(910), [A]) == 250 and len(EX.delivered) == 1)
+    b.stop()
+
+    b, block = fresh("1,1")
+    b.imap().logout()
+    reject(b)
+    check("gives up after two more attempts", until(lambda: "critical" in said()) and EX.logins == 3, EX.logins)
+    time.sleep(3)
+    check("and stays blocked", EX.logins == 3 and os.path.exists(block), EX.logins)
+    os.remove(block)
+    until(lambda: "no longer blocked" in said())
+    EX.logins = 0
+    b.send(mail(911), [A])
+    time.sleep(4)
+    check("no recovery when it failed ever since", EX.logins == 1 and os.path.exists(block), EX.logins)
+    b.stop()
+    EX.fault, EX.logins = None, 0
+    b.start()
+    time.sleep(4)
+    check("no recovery for a block from before startup", EX.logins == 0 and os.path.exists(block), EX.logins)
+    b.stop()
+
+    b, block = fresh("1,1")
+    EX.fault, EX.logins = "unchallenged", 0
+    EX.delivered.clear()
+    code = b.send(mail(920), [A])
+    check("401 without a challenge is temporary", code == 451 and EX.logins == 0, (code, EX.logins))
+    check("and does not block", not os.path.exists(block) and "challenge=false" in b.logged(), b.logged())
+    EX.fault = None
+    check("then it is sent once", b.send(mail(920), [A]) == 250 and len(EX.delivered) == 1, EX.delivered)
+    c = b.imap()
+    c.select("INBOX")
+    EX.fault = "unchallenged"
+    try:
+        c.list()
+        check("IMAP closes the connection", False)
+    except imaplib.IMAP4.abort:
+        check("IMAP closes the connection", not os.path.exists(block))
+    EX.fault = None
+    check("and the next one works", b.imap().noop()[0] == "OK")
+    reject(b)
+    check("a rejected password still blocks", os.path.exists(block) and "challenge=true" in b.logged(), b.logged())
+    EX.fault, EX.logins = "unchallenged", 0
+    time.sleep(5)
+    check("attempts without a login are not counted", os.path.exists(block) and EX.logins == 0 and "critical" not in said(), said())
+    EX.fault = None
+    check("so recovery still works", until(lambda: not os.path.exists(block)) and EX.logins == 1, EX.logins)
+    b.stop()
+
+    b, block = fresh("1,1")
+    reject(b)
+    time.sleep(4)
+    check("a password that never worked is tried once", EX.logins == 1 and os.path.exists(block), EX.logins)
+    check("and that is notified", "critical" in said(), said())
+    EX.fault = None
+    b.stop()
+
+
+def merging(binary, tmp):
+    print("# merged copies")
+    EX.reset()
+    b = Bridge(binary, tmp, PORT)
+    b.stop()
+    b.env["EWSBRIDGE_MERGE_COPIES"] = "true"
+    b.start()
+    mailer = "X-Mailer: Mailspring\r\nDate: Mon, 30 Nov 2026 10:00:00 +0000\r\n"
+
+    def copy(i, rcpt, to=f"{A}, {B}", cc=C, extra=mailer):
+        return b.send(mail(i, to=to, cc=cc, extra=extra, body=f"for {rcpt}"), rcpt if isinstance(rcpt, list) else [rcpt])
+
+    def sent():
+        return [d[0] for d in EX.delivered]
+
+    codes = [copy(60, r) for r in (B, A, C)]
+    check("copies become one message to everyone", codes == [250] * 3 and sent() == [[A, B, C]], (codes, sent()))
+    check("with the first body and unchanged headers", b"for " + B.encode() in EX.delivered[0][1] and b"Bcc" not in EX.delivered[0][1])
+    EX.delivered.clear()
+    later = mailer.replace("10:00", "10:05")
+    check("a later attempt is refused, not swallowed", copy(60, A, extra=later) == 554 and not sent())
+    check("Bcc copies are refused", copy(61, "d@example.invalid") == 550 and not sent())
+    check("other clients are still refused", copy(62, A, extra=later.replace("Mailspring", "Other")) == 550 and not sent())
+    check("without a date too", copy(63, A, extra="X-Mailer: Mailspring\r\n") == 550 and not sent())
+    check("several recipients are not a copy", copy(64, [A, B]) == 550 and not sent())
+    twice = mailer + "X-Mailer: Mailspring\r\n"
+    check("ambiguous headers are refused", copy(65, A, extra=twice) == 550 and not sent())
+    check("a complete message is not affected", copy(66, [A, B, C]) == 250 and sent() == [[A, B, C]])
+    EX.delivered.clear()
+    EX.fault = "ErrorX"
+    check("a rejected copy is reported", copy(67, A) == 554 and not sent())
+    EX.fault = None
+    check("and can be sent again", copy(67, A, extra=later) == 250 and sent() == [[A, B, C]], sent())
+    EX.delivered.clear()
+    EX.fault = "lose-after"
+    codes = [copy(68, A), copy(68, B)]
+    EX.fault = None
+    check("response lost: still one message", codes == [250, 250] and sent() == [[A, B, C]], (codes, sent()))
+    EX.delivered.clear()
+    b.stop()
+    b.start()
+    check("merging survives a restart", copy(68, C) == 250 and not sent())
+    check("addresses compare without case", copy(69, A.upper()) == 250 and sent() == [[A, B, C]], sent())
+    b.stop()
+    EX.reset()
+
+
+def move_only(binary, tmp):
+    print("# move-only folder")
+    EX.reset()
+    b = Bridge(binary, tmp, PORT, write="Trash")
+    b.stop()
+    b.env["EWSBRIDGE_MOVE_FROM"] = "Sent"
+    b.start()
+    ids = [EX.add("sentitems", mail(f"m{i}")) for i in range(3)]
+    EX.items[ids[2]]["date"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3000))
+    other = EX.add("inbox", mail("m9"))
+    c = b.imap()
+    c.select("Sent")
+    u = [x.decode() for x in c.uid("SEARCH", "ALL")[1][0].split()]
+    writes = [op for op in EX.calls if op not in ("GetFolder", "FindFolder", "SyncFolderItems", "GetItem")]
+    check("nothing was written yet", not writes, writes)
+    EX.calls.clear()
+    check("flags are refused", c.uid("STORE", u[0], "+FLAGS", "(\\Deleted)")[0] == "NO")
+    check("keywords are refused", c.uid("STORE", u[0], "+FLAGS", "(Word)")[0] == "NO")
+    check("expunge is refused", c.expunge()[0] == "NO" and c.uid("EXPUNGE", u[0])[0] == "NO")
+    check("copying is refused", c.uid("COPY", u[0], "Trash")[0] == "NO")
+    check("appending is refused", c.append("Sent", None, None, mail("m8"))[0] == "NO")
+    check("recent messages stay", c.uid("MOVE", u[2], "Trash")[0] == "NO")
+    check("also together with older ones", c.uid("MOVE", ",".join(u), "Trash")[0] == "NO")
+    check("the destination must be writable", c.uid("MOVE", u[0], "INBOX")[0] == "NO")
+    check("renaming and deleting are refused", c.rename("Sent", "x")[0] == "NO" and c.delete("Sent")[0] == "NO")
+    read_only = ("GetFolder", "FindFolder", "SyncFolderItems", "GetItem", "Subscribe")
+    check("none of these reached Exchange", all(x in read_only for x in EX.calls), EX.calls)
+    check("an older message can be moved", c.uid("MOVE", u[0], "Trash")[0] == "OK" and EX.items[ids[0]].get("gone"))
+    c.select("Sent", readonly=True)
+    check("but not after EXAMINE", c.uid("MOVE", u[1], "Trash")[0] == "NO" and not EX.items[ids[1]].get("gone"))
+    c.select("INBOX", readonly=True)
+    n = c.uid("SEARCH", "ALL")[1][0].split()[-1].decode()
+    check("other folders stay read-only", c.uid("MOVE", n, "Trash")[0] == "NO" and not EX.items[other].get("gone"))
+    b.stop()
+    EX.reset()
 
 
 def disabled(binary, tmp):
@@ -1116,6 +1314,9 @@ def main(binary):
         with open(f"{tmp}/bin/secret-tool", "w") as f:
             f.write(f'#!/bin/sh\n[ "$5" = imap ] && printf {TOKEN} || printf password\n')
         os.chmod(f"{tmp}/bin/secret-tool", 0o755)
+        with open(f"{tmp}/bin/notify-send", "w") as f:
+            f.write(f'#!/bin/sh\nshift 2\necho "$@" >> {tmp}/notes\n')
+        os.chmod(f"{tmp}/bin/notify-send", 0o755)
         subprocess.run(
             "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost"
             f" -addext subjectAltName=DNS:localhost -keyout {tmp}/key.pem -out {tmp}/cert.pem".split(),
@@ -1145,8 +1346,11 @@ def main(binary):
             push(b)
             moves(b)
             calendar(b)
+            merging(binary, tmp)
+            move_only(binary, tmp)
             disabled(binary, tmp)
             outage(binary, tmp)
+            login_recovery(binary, tmp)
             doctor(binary, tmp)
             check("logs contain no password", TOKEN not in b.logged() and "hello" not in b.logged())
         finally:

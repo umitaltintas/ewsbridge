@@ -36,7 +36,7 @@ and [FAQ](https://davmail.sourceforge.net/faq.html), except those marked †, wh
 | Proxy settings | Yes | No |
 | Listen on the network, TLS for clients | Yes | No, loopback only |
 | Exchange password | Not stored by DavMail; every mail client holds it | In the system keyring; clients use a separate local password |
-| After a rejected login (401) | Next client attempt reaches Exchange † | All attempts stop until you intervene |
+| After a rejected login (401) | Next client attempt reaches Exchange † | All attempts stop; a password that worked before is tried twice more, after 15 minutes and an hour later |
 
 ## Mail
 

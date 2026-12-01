@@ -22,7 +22,8 @@ mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
 
 ## Rules the code must keep
 
-1. **Writes need a `Grant`**, created only by checking the allowlist.
+1. **Writes need a `Grant`**, created only by checking the allowlist. `move_from` grants
+   moving out of a folder and nothing else.
 2. **One send path, no hard delete.** Sending needs a `SendGrant`. A test checks `ews.rs`.
 3. **Never resend a write.** libcurl silently retries requests on dropped connections,
    which duplicated messages. Write bodies therefore cannot be rewound.
@@ -31,9 +32,14 @@ mail client --IMAP, loopback--> ewsbridge --EWS over TLS, NTLM--> Exchange
    clients treat `NO` as permanent.
 5. **UIDs never change.** Assignment is serialized, transactions start with
    `BEGIN IMMEDIATE`, and moved messages get ascending UIDs.
-6. **One 401 stops everything** until the user intervenes.
+6. **One 401 stops everything.** If the password has worked since startup, one login request
+   is sent after 15 minutes and a last one an hour later, because servers can answer 401
+   during an outage. No client request is sent until one succeeds. After that, or with a
+   password that never worked, the user has to intervene. A 401 before the server's NTLM
+   challenge does not count: no password was sent, so it is treated as a network failure.
 7. **Recipients must match.** Exchange delivers to the header recipients, SMTP to the envelope.
    A message goes out only if both are the same set; envelope-only recipients become Bcc.
+   `merge_copies` is the one exception, and sends to exactly the To and Cc addresses.
 8. **No message content or credentials in logs.**
 
 ## Known limits

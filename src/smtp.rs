@@ -193,13 +193,21 @@ fn submit(app: &App, raw: &[u8], rcpt: &[String]) -> String {
             .take(400)
             .collect()
     };
-    let o = match mime::outgoing(raw, rcpt) {
+    let o = match mime::prepare(raw, rcpt, app.merge_copies) {
         Ok(o) => o,
         Err(e) => return format!("550 {}", clean(e)),
     };
     let _g = SENDING.lock().unwrap_or_else(|e| e.into_inner());
-    match deliver(app, &o, rcpt) {
-        Ok(true) => "250 sent".into(),
+    match deliver(app, &o) {
+        Ok(true) => {
+            if o.merged.is_some() {
+                log::info(
+                    "smtp",
+                    format_args!("per-recipient copies merged into one message"),
+                );
+            }
+            "250 sent".into()
+        }
         Ok(false) => {
             log::info(
                 "smtp",
@@ -222,11 +230,23 @@ fn submit(app: &App, raw: &[u8], rcpt: &[String]) -> String {
     }
 }
 
-fn deliver(app: &App, o: &mime::Outgoing, rcpt: &[String]) -> Result<bool, SendError> {
+fn deliver(app: &App, o: &mime::Outgoing) -> Result<bool, SendError> {
     use SendError::*;
     let g = SendGrant::check(app.smtp.is_some()).map_err(Rejected)?;
     let (mut ews, mut st) = (app.ews().map_err(NotSent)?, app.store().map_err(NotSent)?);
-    let key = proto::fingerprint(&o.message_id, rcpt, &o.mime);
+    let (key, sent, pending) = match &o.merged {
+        // Copies differ in their tracking links, so the body cannot identify the message.
+        Some(date) => (
+            format!("merged {}", proto::fingerprint(&o.message_id, &o.rcpt, b"")),
+            format!("sent {date}"),
+            format!("pending {date}"),
+        ),
+        None => (
+            proto::fingerprint(&o.message_id, &o.rcpt, &o.mime),
+            "sent".into(),
+            "pending".into(),
+        ),
+    };
     let (n, id) = match st.sent_folder().map_err(NotSent)? {
         Some(f) => f,
         None => {
@@ -238,16 +258,21 @@ fn deliver(app: &App, o: &mime::Outgoing, rcpt: &[String]) -> Result<bool, SendE
         }
     };
     let prior = st.outbox(&key).map_err(NotSent)?;
-    if prior.as_deref() == Some("sent") {
+    if prior.as_deref() == Some(sent.as_str()) {
         return Ok(false);
+    }
+    if prior.as_deref().is_some_and(|p| p.starts_with("sent")) {
+        return Err(Rejected(anyhow::anyhow!(
+            "this message already went to everyone in To and Cc; write a new one to send it again"
+        )));
     }
     st.sync(&mut ews, n, &id, |_| Ok(())).map_err(NotSent)?;
     if prior.is_some() && find(&mut ews, &mut st, n, 0, &o.message_id).map_err(NotSent)? {
-        let _ = st.set_outbox(&key, "sent");
+        let _ = st.set_outbox(&key, &sent);
         return Ok(false);
     }
     let before = st.uidnext(n).map_err(NotSent)?;
-    st.set_outbox(&key, "pending").map_err(NotSent)?;
+    st.set_outbox(&key, &pending).map_err(NotSent)?;
     match ews.send(&g, &o.mime) {
         Ok(()) => {}
         Err(Unknown(e)) => {
@@ -275,7 +300,7 @@ fn deliver(app: &App, o: &mime::Outgoing, rcpt: &[String]) -> Result<bool, SendE
             return Err(e);
         }
     }
-    if let Err(e) = st.set_outbox(&key, "sent") {
+    if let Err(e) = st.set_outbox(&key, &sent) {
         log::warn("smtp", format_args!("sent, but recording it failed: {e:#}"))
     }
     Ok(true)
