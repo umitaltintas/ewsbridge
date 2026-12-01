@@ -18,8 +18,21 @@ fn delays() -> Vec<Duration> {
 }
 
 fn notify(urgency: &str, body: &str) {
-    let r = Command::new("notify-send")
-        .args(["--app-name=ewsbridge", "--urgency", urgency, "ewsbridge", body])
+    let mut c = if cfg!(target_os = "macos") {
+        let mut c = Command::new("osascript");
+        c.args(["-e", "on run a"])
+            .args([
+                "-e",
+                "display notification (item 1 of a) with title \"ewsbridge\"",
+            ])
+            .args(["-e", "end run", body]);
+        c
+    } else {
+        let mut c = Command::new("notify-send");
+        c.args(["--app-name=ewsbridge", "--urgency", urgency, "ewsbridge", body]);
+        c
+    };
+    let r = c
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

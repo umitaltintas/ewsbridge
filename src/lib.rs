@@ -5,6 +5,7 @@ mod doctor;
 mod ews;
 mod ics;
 mod imap;
+mod keyring;
 mod log;
 mod mime;
 mod proto;
@@ -12,12 +13,12 @@ mod recovery;
 mod search;
 mod smtp;
 mod store;
+use crate::keyring::lookup;
 use anyhow::{Context, Result, bail};
 use std::{
-    io::{Read, Write},
+    io::Read,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::PathBuf,
-    process::{Command, Stdio},
     sync::{Arc, atomic::Ordering},
     time::Instant,
 };
@@ -125,26 +126,8 @@ impl App {
     }
 }
 
-fn secret_tool(args: &[&str]) -> Command {
-    let mut c = Command::new("secret-tool");
-    c.args(args);
-    c
-}
-
-fn lookup(account: &str) -> Result<Option<String>> {
-    let o = secret_tool(&["lookup", "service", "ewsbridge", "account", account])
-        .output()
-        .context("cannot run secret-tool (libsecret)")?;
-    Ok(Some(String::from_utf8(o.stdout)?).filter(|s| !s.is_empty()))
-}
-
 fn set_password() -> Result<()> {
-    let label = "--label=ewsbridge: Exchange password";
-    let s = secret_tool(&["store", label, "service", "ewsbridge", "account", "exchange"]).status()?;
-    if !s.success() {
-        bail!("secret-tool failed");
-    }
-    Ok(())
+    keyring::prompt("exchange", "ewsbridge: Exchange password")
 }
 
 pub fn random_hex() -> Result<String> {
@@ -159,14 +142,7 @@ fn init() -> Result<()> {
         return Ok(());
     }
     let token = random_hex()?;
-    let label = "--label=ewsbridge: local IMAP password";
-    let mut c = secret_tool(&["store", label, "service", "ewsbridge", "account", "imap"])
-        .stdin(Stdio::piped())
-        .spawn()?;
-    c.stdin.take().context("stdin")?.write_all(token.as_bytes())?;
-    if !c.wait()?.success() {
-        bail!("secret-tool failed");
-    }
+    keyring::store("imap", "ewsbridge: local IMAP password", &token)?;
     println!("Created. Show it with `ewsbridge show-token`.");
     Ok(())
 }

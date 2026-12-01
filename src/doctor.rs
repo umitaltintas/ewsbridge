@@ -71,10 +71,7 @@ pub fn run() -> Result<bool> {
     match lookup("imap") {
         Ok(Some(_)) => r.ok("local password is in the keyring"),
         Ok(None) => r.fail("no local password in the keyring", "Run `ewsbridge init`."),
-        Err(e) => r.fail(
-            &format!("keyring: {e:#}"),
-            "Install libsecret and unlock the keyring.",
-        ),
+        Err(e) => r.fail(&format!("keyring: {e:#}"), crate::keyring::HELP),
     }
     let password = match lookup("exchange") {
         Ok(Some(p)) => {
